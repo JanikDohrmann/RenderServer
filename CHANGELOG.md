@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
 ### Added
 
 - **Core Single- & Multi-Node Architecture (.NET 10 `.slnx`):**
@@ -58,4 +60,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/commits/main
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/JanikDohrmann/RenderServer/releases/tag/v1.0.0
