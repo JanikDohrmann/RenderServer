@@ -56,8 +56,8 @@ public sealed class StorageOptions
 {
     public const string SectionName = "Storage";
 
-    public string RootPath { get; set; } = "data\\jobs";
-    public string DatabasePath { get; set; } = "data\\renderserver.db";
+    public string RootPath { get; set; } = "data/jobs";
+    public string DatabasePath { get; set; } = "data/renderserver.db";
     public long MaxUploadBytes { get; set; } = 5L * 1024 * 1024 * 1024;
     public long MaxExtractedBytes { get; set; } = 20L * 1024 * 1024 * 1024;
     public int MaxArchiveEntries { get; set; } = 20000;
@@ -70,8 +70,8 @@ public sealed class SecurityOptions
 {
     public const string SectionName = "Security";
 
-    public string SecretsFilePath { get; set; } = "secrets\\auth.json";
-    public string DataProtectionKeysPath { get; set; } = "secrets\\dp-keys";
+    public string SecretsFilePath { get; set; } = "secrets/auth.json";
+    public string DataProtectionKeysPath { get; set; } = "secrets/dp-keys";
     public int SessionTimeoutMinutes { get; set; } = 480;
     public int MaxFailedLoginAttempts { get; set; } = 5;
     public int LockoutMinutes { get; set; } = 15;

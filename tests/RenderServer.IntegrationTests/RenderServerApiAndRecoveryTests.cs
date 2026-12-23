@@ -381,10 +381,12 @@ public sealed class RenderServerApiAndRecoveryTests : IDisposable
             if (f == 3) { art3Id = regId!.Value; frame3PubPath = abs; }
         }
 
-        // Tamper frame 3 with a valid copy of frame 1 AND hold it open for reading so quarantine fails
+        // Tamper frame 3 with a valid copy of frame 1 AND block quarantine relocation (OS-aware:
+        // Windows open handle blocks File.Move; Linux POSIX rename() ignores open handles, so we remove
+        // write permission on the parent directory while keeping read access intact).
         File.Copy(frame1AbsPath, frame3PubPath, overwrite: true);
 
-        await using (new FileStream(frame3PubPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (CrossPlatformQuarantineBlocker.Lock(frame3PubPath))
         {
             await queue.RunStartupRecoveryAsync(CancellationToken.None);
 
@@ -1024,6 +1026,46 @@ public sealed class RenderServerApiAndRecoveryTests : IDisposable
         var crcBuf = new byte[4];
         BinaryPrimitives.WriteUInt32BigEndian(crcBuf, crc ^ 0xFFFFFFFFu);
         s.Write(crcBuf);
+    }
+
+    private sealed class CrossPlatformQuarantineBlocker : IDisposable
+    {
+        private readonly FileStream? _windowsLockStream;
+        private readonly string? _unixLockedDir;
+        private readonly UnixFileMode _originalUnixMode;
+
+        private CrossPlatformQuarantineBlocker(FileStream? windowsLockStream, string? unixLockedDir, UnixFileMode originalUnixMode)
+        {
+            _windowsLockStream = windowsLockStream;
+            _unixLockedDir = unixLockedDir;
+            _originalUnixMode = originalUnixMode;
+        }
+
+        public static CrossPlatformQuarantineBlocker Lock(string filePath)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return new CrossPlatformQuarantineBlocker(
+                    new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read),
+                    null,
+                    default);
+            }
+
+            var parentDir = Path.GetDirectoryName(filePath)
+                ?? throw new InvalidOperationException("Parent directory missing.");
+            var original = File.GetUnixFileMode(parentDir);
+            File.SetUnixFileMode(parentDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return new CrossPlatformQuarantineBlocker(null, parentDir, original);
+        }
+
+        public void Dispose()
+        {
+            _windowsLockStream?.Dispose();
+            if (_unixLockedDir is not null && !OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(_unixLockedDir, _originalUnixMode);
+            }
+        }
     }
 
     private sealed class FakeBlenderProfileResolver : IBlenderProfileResolver

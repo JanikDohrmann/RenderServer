@@ -10,7 +10,7 @@ public sealed class NodeAgentOptions
     public string ControllerBaseUrl { get; set; } = "https://localhost:5001";
     public string? TrustedCertificateThumbprint { get; set; }
     public string? NodeToken { get; set; }
-    public string TokenFilePath { get; set; } = "secrets\\node-token.dat";
+    public string TokenFilePath { get; set; } = "secrets/node-token.dat";
     public string WorkDirectory { get; set; } = "work";
     public string CacheDirectory { get; set; } = "cache";
 
