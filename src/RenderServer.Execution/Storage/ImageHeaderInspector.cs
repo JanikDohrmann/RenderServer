@@ -173,79 +173,148 @@ public static class ImageHeaderInspector
 
     /// <summary>
     /// Full OpenEXR header + scanline offset table + final chunk bounds validation so truncated EXRs are rejected.
+    /// Streams header attributes of arbitrary size (e.g., large Cryptomatte manifests, metadata, or embedded previews)
+    /// without truncating at a fixed probe buffer size.
     /// </summary>
     private static async Task<ImageHeaderResult> InspectExrFullAsync(FileStream stream, CancellationToken cancellationToken)
     {
-        var headerProbeLen = (int)Math.Min(stream.Length, 131072);
-        var buf = new byte[headerProbeLen];
-        if (!await ReadExactAsync(stream, buf, cancellationToken))
+        if (stream.Length < 10)
         {
             return new ImageHeaderResult(false, 0, 0, "EXR-Header unvollständig.");
         }
 
-        if (buf.Length < 10 || !buf.AsSpan(0, 4).SequenceEqual(ExrMagic))
+        var reader = new BufferedExrReader(stream);
+        var preamble = new byte[8];
+        if (!await reader.ReadExactAsync(preamble, cancellationToken))
+        {
+            return new ImageHeaderResult(false, 0, 0, "EXR-Header unvollständig.");
+        }
+
+        if (!preamble.AsSpan(0, 4).SequenceEqual(ExrMagic))
         {
             return new ImageHeaderResult(false, 0, 0, "Ungültige OpenEXR-Signatur.");
         }
 
-        var versionField = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(4, 4));
+        var versionField = BinaryPrimitives.ReadUInt32LittleEndian(preamble.AsSpan(4, 4));
         var isTiled = (versionField & 0x200) != 0;
+        var isNonImage = (versionField & 0x800) != 0;
         var isMultiPart = (versionField & 0x1000) != 0;
 
         int? width = null;
         int? height = null;
         byte? compression = null;
-        var headerEndOffset = -1;
+        long headerEndOffset = -1;
 
-        var offset = 8;
-        while (offset < buf.Length)
+        var headerCount = 0;
+        const int maxHeaders = 1024;
+        const int maxAttributesPerHeader = 100_000;
+        const int maxIdentifierBytes = 512;
+
+        var attrSizeBuf = new byte[4];
+        var box2iBuf = new byte[16];
+        var singleByteBuf = new byte[1];
+
+        while (true)
         {
-            if (buf[offset] == 0)
+            if (headerCount >= maxHeaders)
             {
-                headerEndOffset = offset + 1;
+                return new ImageHeaderResult(false, 0, 0, "OpenEXR enthält zu viele Header-Teile.");
+            }
+
+            var attrCount = 0;
+            var headerTerminated = false;
+
+            while (true)
+            {
+                var (nameOk, nameValue) = await reader.ReadNullTerminatedAsciiAsync(maxIdentifierBytes, cancellationToken);
+                if (!nameOk)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Header-Abschluss fehlt.");
+                }
+
+                if (nameValue.Length == 0)
+                {
+                    headerTerminated = true;
+                    break;
+                }
+
+                if (++attrCount > maxAttributesPerHeader)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Header enthält zu viele Attribute.");
+                }
+
+                var (typeOk, typeValue) = await reader.ReadNullTerminatedAsciiAsync(maxIdentifierBytes, cancellationToken);
+                if (!typeOk || typeValue.Length == 0)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut unvollständig.");
+                }
+
+                if (!await reader.ReadExactAsync(attrSizeBuf, cancellationToken))
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
+                }
+
+                var attrSize = BinaryPrimitives.ReadInt32LittleEndian(attrSizeBuf);
+                if (attrSize < 0 || reader.Position + attrSize > reader.Length)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
+                }
+
+                if (headerCount == 0 && nameValue == "dataWindow" && typeValue == "box2i" && attrSize == 16)
+                {
+                    if (!await reader.ReadExactAsync(box2iBuf, cancellationToken))
+                    {
+                        return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
+                    }
+
+                    var xMin = BinaryPrimitives.ReadInt32LittleEndian(box2iBuf.AsSpan(0, 4));
+                    var yMin = BinaryPrimitives.ReadInt32LittleEndian(box2iBuf.AsSpan(4, 4));
+                    var xMax = BinaryPrimitives.ReadInt32LittleEndian(box2iBuf.AsSpan(8, 4));
+                    var yMax = BinaryPrimitives.ReadInt32LittleEndian(box2iBuf.AsSpan(12, 4));
+                    width = xMax - xMin + 1;
+                    height = yMax - yMin + 1;
+                }
+                else if (headerCount == 0 && nameValue == "compression" && typeValue == "compression" && attrSize == 1)
+                {
+                    if (!await reader.ReadExactAsync(singleByteBuf, cancellationToken))
+                    {
+                        return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
+                    }
+
+                    compression = singleByteBuf[0];
+                }
+                else if (attrSize > 0)
+                {
+                    if (!reader.Skip(attrSize))
+                    {
+                        return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
+                    }
+                }
+            }
+
+            if (!headerTerminated)
+            {
+                return new ImageHeaderResult(false, 0, 0, "OpenEXR-Header-Abschluss fehlt.");
+            }
+
+            if (isMultiPart && attrCount == 0)
+            {
+                if (headerCount == 0)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR Multi-Part-Header ist leer.");
+                }
+
+                headerEndOffset = reader.Position;
                 break;
             }
 
-            var nameEnd = Array.IndexOf(buf, (byte)0, offset);
-            if (nameEnd < 0)
+            headerCount++;
+
+            if (!isMultiPart)
             {
+                headerEndOffset = reader.Position;
                 break;
             }
-
-            var name = Encoding.ASCII.GetString(buf, offset, nameEnd - offset);
-            offset = nameEnd + 1;
-
-            var typeEnd = Array.IndexOf(buf, (byte)0, offset);
-            if (typeEnd < 0 || typeEnd + 5 > buf.Length)
-            {
-                break;
-            }
-
-            var type = Encoding.ASCII.GetString(buf, offset, typeEnd - offset);
-            offset = typeEnd + 1;
-
-            var attrSize = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(offset, 4));
-            offset += 4;
-            if (attrSize < 0 || offset + attrSize > buf.Length)
-            {
-                return new ImageHeaderResult(false, 0, 0, "OpenEXR-Headerattribut abgeschnitten.");
-            }
-
-            if (name == "dataWindow" && type == "box2i" && attrSize == 16)
-            {
-                var xMin = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(offset, 4));
-                var yMin = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(offset + 4, 4));
-                var xMax = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(offset + 8, 4));
-                var yMax = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(offset + 12, 4));
-                width = xMax - xMin + 1;
-                height = yMax - yMin + 1;
-            }
-            else if (name == "compression" && type == "compression" && attrSize == 1)
-            {
-                compression = buf[offset];
-            }
-
-            offset += attrSize;
         }
 
         if (headerEndOffset < 0)
@@ -259,64 +328,157 @@ public static class ImageHeaderInspector
         }
 
         // For standard single-part scanline EXR files, validate the entire line offset table and chunk extents
-        if (!isTiled && !isMultiPart && compression.HasValue)
+        if (!isTiled && !isMultiPart && !isNonImage && compression.HasValue)
         {
-            var linesPerBlock = compression.Value switch
+            int? linesPerBlock = compression.Value switch
             {
-                0 or 1 or 2 => 1,   // NO_COMPRESSION, RLE, ZIPS
-                3 or 5 => 16,       // ZIP, PXR24
-                4 or 6 or 7 or 8 => 32, // PIZ, B44, B44A, DWAA
-                9 => 256,           // DWAB
-                _ => 1
+                0 or 1 or 2 => 1,          // NO_COMPRESSION, RLE, ZIPS
+                3 or 5 => 16,              // ZIP, PXR24
+                4 or 6 or 7 or 8 or 11 => 32, // PIZ, B44, B44A, DWAA, HTJ2K32
+                9 or 10 => 256,            // DWAB, HTJ2K256
+                _ => null
             };
 
-            var chunkCount = (height.Value + linesPerBlock - 1) / linesPerBlock;
-            var offsetTableBytes = (long)chunkCount * 8L;
-            var dataStartOffset = headerEndOffset + offsetTableBytes;
-
-            if (stream.Length < dataStartOffset)
+            if (linesPerBlock.HasValue)
             {
-                return new ImageHeaderResult(false, 0, 0, "OpenEXR-Offsettabelle abgeschnitten.");
-            }
+                var chunkCount = (height.Value + linesPerBlock.Value - 1) / linesPerBlock.Value;
+                var offsetTableBytes = (long)chunkCount * 8L;
+                var dataStartOffset = headerEndOffset + offsetTableBytes;
 
-            stream.Seek(headerEndOffset, SeekOrigin.Begin);
-            var tableBuf = new byte[offsetTableBytes];
-            if (!await ReadExactAsync(stream, tableBuf, cancellationToken))
-            {
-                return new ImageHeaderResult(false, 0, 0, "OpenEXR-Offsettabelle konnte nicht vollständig gelesen werden.");
-            }
-
-            ulong maxChunkOffset = 0;
-            for (var i = 0; i < chunkCount; i++)
-            {
-                var chunkOff = BinaryPrimitives.ReadUInt64LittleEndian(tableBuf.AsSpan(i * 8, 8));
-                if (chunkOff < (ulong)dataStartOffset || chunkOff + 8UL > (ulong)stream.Length)
+                if (stream.Length < dataStartOffset)
                 {
-                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Chunk-Offset liegt außerhalb der Datei (abgeschnitten).");
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Offsettabelle abgeschnitten.");
                 }
 
-                if (chunkOff > maxChunkOffset)
+                stream.Seek(headerEndOffset, SeekOrigin.Begin);
+                var tableBuf = new byte[offsetTableBytes];
+                if (!await ReadExactAsync(stream, tableBuf, cancellationToken))
                 {
-                    maxChunkOffset = chunkOff;
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Offsettabelle konnte nicht vollständig gelesen werden.");
                 }
-            }
 
-            // Inspect the final scanline block's pixelDataSize to confirm no trailing truncation
-            stream.Seek((long)maxChunkOffset, SeekOrigin.Begin);
-            var chunkHeader = new byte[8];
-            if (!await ReadExactAsync(stream, chunkHeader, cancellationToken))
-            {
-                return new ImageHeaderResult(false, 0, 0, "Letzter OpenEXR-Scanline-Header abgeschnitten.");
-            }
+                ulong maxChunkOffset = 0;
+                for (var i = 0; i < chunkCount; i++)
+                {
+                    var chunkOff = BinaryPrimitives.ReadUInt64LittleEndian(tableBuf.AsSpan(i * 8, 8));
+                    if (chunkOff < (ulong)dataStartOffset || chunkOff + 8UL > (ulong)stream.Length)
+                    {
+                        return new ImageHeaderResult(false, 0, 0, "OpenEXR-Chunk-Offset liegt außerhalb der Datei (abgeschnitten).");
+                    }
 
-            var pixelDataSize = BinaryPrimitives.ReadInt32LittleEndian(chunkHeader.AsSpan(4, 4));
-            if (pixelDataSize < 0 || maxChunkOffset + 8UL + (ulong)pixelDataSize > (ulong)stream.Length)
-            {
-                return new ImageHeaderResult(false, 0, 0, "OpenEXR-Bilddaten sind abgeschnitten.");
+                    if (chunkOff > maxChunkOffset)
+                    {
+                        maxChunkOffset = chunkOff;
+                    }
+                }
+
+                // Inspect the final scanline block's pixelDataSize to confirm no trailing truncation
+                stream.Seek((long)maxChunkOffset, SeekOrigin.Begin);
+                var chunkHeader = new byte[8];
+                if (!await ReadExactAsync(stream, chunkHeader, cancellationToken))
+                {
+                    return new ImageHeaderResult(false, 0, 0, "Letzter OpenEXR-Scanline-Header abgeschnitten.");
+                }
+
+                var pixelDataSize = BinaryPrimitives.ReadInt32LittleEndian(chunkHeader.AsSpan(4, 4));
+                if (pixelDataSize < 0 || maxChunkOffset + 8UL + (ulong)pixelDataSize > (ulong)stream.Length)
+                {
+                    return new ImageHeaderResult(false, 0, 0, "OpenEXR-Bilddaten sind abgeschnitten.");
+                }
             }
         }
 
         return new ImageHeaderResult(true, width.Value, height.Value, null);
+    }
+
+    private sealed class BufferedExrReader(FileStream stream)
+    {
+        private readonly byte[] _buf = new byte[16384];
+        private int _pos;
+        private int _len;
+        private long _bufStartOffset = stream.Position;
+
+        public long Position => _bufStartOffset + _pos;
+        public long Length => stream.Length;
+
+        public async Task<bool> ReadExactAsync(byte[] destination, CancellationToken cancellationToken)
+        {
+            var written = 0;
+            while (written < destination.Length)
+            {
+                if (_pos >= _len && !await RefillAsync(cancellationToken))
+                {
+                    return false;
+                }
+
+                var toCopy = Math.Min(destination.Length - written, _len - _pos);
+                Buffer.BlockCopy(_buf, _pos, destination, written, toCopy);
+                _pos += toCopy;
+                written += toCopy;
+            }
+
+            return true;
+        }
+
+        public async Task<(bool Ok, string Value)> ReadNullTerminatedAsciiAsync(int maxLength, CancellationToken cancellationToken)
+        {
+            var sb = new StringBuilder();
+            while (true)
+            {
+                if (_pos >= _len && !await RefillAsync(cancellationToken))
+                {
+                    return (false, string.Empty);
+                }
+
+                var b = _buf[_pos++];
+                if (b == 0)
+                {
+                    return (true, sb.ToString());
+                }
+
+                if (sb.Length >= maxLength)
+                {
+                    return (false, string.Empty);
+                }
+
+                sb.Append((char)b);
+            }
+        }
+
+        public bool Skip(long count)
+        {
+            if (count < 0)
+            {
+                return false;
+            }
+
+            var target = Position + count;
+            if (target > Length)
+            {
+                return false;
+            }
+
+            var bufferedRemaining = _len - _pos;
+            if (count <= bufferedRemaining)
+            {
+                _pos += (int)count;
+                return true;
+            }
+
+            stream.Seek(target, SeekOrigin.Begin);
+            _bufStartOffset = target;
+            _pos = 0;
+            _len = 0;
+            return true;
+        }
+
+        private async Task<bool> RefillAsync(CancellationToken cancellationToken)
+        {
+            _bufStartOffset = stream.Position;
+            _pos = 0;
+            _len = await stream.ReadAsync(_buf, cancellationToken);
+            return _len > 0;
+        }
     }
 
     private static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)

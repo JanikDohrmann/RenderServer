@@ -281,6 +281,14 @@ public interface IJobValidationQueue
     IAsyncEnumerable<Guid> ReadAllAsync(CancellationToken cancellationToken);
 }
 
+public sealed record AttemptProgressSnapshot(
+    Guid JobId,
+    Guid AttemptId,
+    int? FrameNumber,
+    int? CurrentSample,
+    int? TotalSamples,
+    DateTime TimestampUtc);
+
 public interface IRenderProgressReporter
 {
     Task PublishAsync(JobLiveEventDto liveEvent, CancellationToken cancellationToken = default);
@@ -289,6 +297,7 @@ public interface IRenderProgressReporter
     double? GetEstimatedRemainingSeconds(Guid jobId, int remainingFrames);
     void RecordFrameDuration(Guid jobId, double seconds);
     void ClearJobMetrics(Guid jobId);
+    AttemptProgressSnapshot? GetLatestAttemptProgress(Guid attemptId) => null;
 }
 
 public interface ISecretStore

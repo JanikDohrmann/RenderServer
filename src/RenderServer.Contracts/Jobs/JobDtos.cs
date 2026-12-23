@@ -33,6 +33,18 @@ public sealed record UploadSceneResponse(
     string? SelectedEntryBlend,
     IReadOnlyList<string> SceneCandidates);
 
+public sealed record ActiveAttemptSummaryDto(
+    Guid TaskId,
+    Guid AttemptId,
+    int TaskSequenceNumber,
+    string WorkerName,
+    bool IsRemote,
+    int? CurrentFrame,
+    IReadOnlyList<int> FrameNumbers,
+    DateTime StartedAtUtc,
+    int? CurrentSample = null,
+    int? TotalSamples = null);
+
 public sealed record JobSummaryDto(
     Guid Id,
     string Name,
@@ -55,7 +67,8 @@ public sealed record JobSummaryDto(
     DateTime? QueuedAtUtc,
     DateTime? StartedAtUtc,
     DateTime? CompletedAtUtc,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    IReadOnlyList<ActiveAttemptSummaryDto>? ActiveAttempts = null);
 
 public sealed record RenderAttemptDto(
     Guid Id,

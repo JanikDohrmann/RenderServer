@@ -2,6 +2,7 @@
 @rendermode InteractiveServer
 @attribute [Authorize(Policy = AuthPolicies.DashboardOnly)]
 @implements IAsyncDisposable
+@using System.Globalization
 @inject IJobService JobService
 @inject IRenderProgressReporter ProgressReporter
 @inject NavigationManager Navigation
@@ -15,7 +16,8 @@
 else
 {
     var s = _job.Summary;
-    var displayPct = _liveProgress ?? s.ProgressPercent;
+    var activeAttempts = s.ActiveAttempts ?? [];
+    var displayPct = ComputeLiveJobProgress(s, activeAttempts);
 
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px;">
         <div>
@@ -79,13 +81,54 @@ else
     }
 
     <div class="card">
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-            <strong>Gesamtfortschritt: @displayPct.ToString("0.0") %</strong>
-            <span class="muted">@(_liveDetail ?? $"{s.CompletedFrames} / {s.TotalFrames} Frames veröffentlicht")</span>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+                <strong>Gesamtfortschritt: @displayPct.ToString("0.0") %</strong>
+                @if (activeAttempts.Count > 0)
+                {
+                    <span class="badge @(activeAttempts.Count > 1 ? "badge-completed" : "badge-running")">
+                        @activeAttempts.Count Worker aktiv
+                    </span>
+                }
+            </div>
+            <span class="muted">@s.CompletedFrames / @s.TotalFrames Frames veröffentlicht</span>
         </div>
         <div class="progress-track">
-            <div class="progress-fill" style="width:@($"{displayPct:0.#}%")"></div>
+            <div class="progress-fill" style="width:@FormatCssPercent(displayPct)"></div>
         </div>
+
+        @if (activeAttempts.Count > 0)
+        {
+            <div class="worker-grid">
+                @foreach (var att in activeAttempts)
+                {
+                    var live = GetLiveAttemptState(att);
+                    var attPct = live.SamplePercent;
+                    <div class="worker-card">
+                        <div class="worker-card-header">
+                            <span class="badge @(att.IsRemote ? "badge-remote" : "badge-local")">@att.WorkerName</span>
+                            <span class="mono muted">Task #@att.TaskSequenceNumber · Frame @(live.Frame?.ToString() ?? "—")</span>
+                        </div>
+                        <div class="progress-track progress-track-sm">
+                            <div class="progress-fill @(att.IsRemote ? "progress-fill-remote" : "")" style="width:@FormatCssPercent(attPct)"></div>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; margin-top:6px; font-size:0.82rem;">
+                            <span class="mono">
+                                @if (live.CurrentSample.HasValue && live.TotalSamples is > 0)
+                                {
+                                    @($"Sample {live.CurrentSample}/{live.TotalSamples} ({attPct:0.0} %)")
+                                }
+                                else
+                                {
+                                    <span class="muted">Szene wird geladen / vorbereitet…</span>
+                                }
+                            </span>
+                            <span class="mono muted">@FormatDuration(att.StartedAtUtc, DateTime.UtcNow)</span>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
 
         <div class="grid-4" style="margin-top:16px;">
             <div class="stat-box">
@@ -203,17 +246,43 @@ else
                         <td><span class="badge @GetBadgeClass(task.Status)">@task.Status</span></td>
                         <td>
                             @task.Attempts.Count (Retries: @task.RetryCount@if (task.LeaseRecoveryCount > 0) { <text>, Lease-Rec: @task.LeaseRecoveryCount</text> })
-                            @if (task.Attempts.FirstOrDefault() is { NodeName: { Length: > 0 } nodeName })
+                            @if (task.Attempts.FirstOrDefault() is { } latestAttempt)
                             {
-                                <div class="muted">Node: @nodeName</div>
+                                var isRemoteAtt = latestAttempt.NodeId.HasValue;
+                                var workerLabel = string.IsNullOrWhiteSpace(latestAttempt.NodeName) ? "Lokal (Controller)" : latestAttempt.NodeName;
+                                <div style="margin-top:4px;">
+                                    <span class="badge @(isRemoteAtt ? "badge-remote" : "badge-local")">@workerLabel</span>
+                                </div>
                             }
                         </td>
                         <td class="mono muted" style="white-space:nowrap; font-size:0.85rem;">
                             <div title="@FormatUtcTooltip(task.StartedAtUtc)">Start: @FormatLocalTimestamp(task.StartedAtUtc)</div>
                             <div title="@FormatUtcTooltip(task.CompletedAtUtc)">Ende: @FormatLocalTimestamp(task.CompletedAtUtc)</div>
                         </td>
-                        <td class="mono" style="white-space:nowrap;">@FormatDuration(task.StartedAtUtc, task.CompletedAtUtc)</td>
-                        <td class="mono">@task.ProgressPercent.ToString("0.0") %</td>
+                        <td class="mono" style="white-space:nowrap;">
+                            @if (task.Status == "Running" && task.StartedAtUtc.HasValue && !task.CompletedAtUtc.HasValue)
+                            {
+                                @($"{FormatDuration(task.StartedAtUtc, DateTime.UtcNow)} (läuft)")
+                            }
+                            else
+                            {
+                                @FormatDuration(task.StartedAtUtc, task.CompletedAtUtc)
+                            }
+                        </td>
+                        <td class="mono" style="min-width:140px;">
+                            @if (task.Status == "Running" && task.ActiveAttemptId.HasValue && _liveAttempts.TryGetValue(task.ActiveAttemptId.Value, out var taskLive) && taskLive.CurrentSample.HasValue && taskLive.TotalSamples is > 0)
+                            {
+                                var tPct = taskLive.SamplePercent;
+                                <div>Frame @(taskLive.Frame ?? task.CurrentFrame) · @taskLive.CurrentSample/@taskLive.TotalSamples</div>
+                                <div class="progress-track progress-track-sm" style="margin-top:4px;">
+                                    <div class="progress-fill @(task.Attempts.FirstOrDefault()?.NodeId.HasValue == true ? "progress-fill-remote" : "")" style="width:@FormatCssPercent(tPct)"></div>
+                                </div>
+                            }
+                            else
+                            {
+                                @($"{task.ProgressPercent:0.0} %")
+                            }
+                        </td>
                         <td>
                             @if (!string.IsNullOrWhiteSpace(task.ErrorMessage))
                             {
@@ -270,12 +339,19 @@ else
 }
 
 @code {
+    private sealed record LiveAttemptState(int? Frame, int? CurrentSample, int? TotalSamples)
+    {
+        public double SamplePercent =>
+            CurrentSample.HasValue && TotalSamples is > 0
+                ? Math.Clamp((double)CurrentSample.Value / TotalSamples.Value * 100.0, 0.0, 100.0)
+                : 0.0;
+    }
+
     [Parameter] public Guid Id { get; set; }
 
     private JobDetailDto? _job;
     private string? _error;
-    private double? _liveProgress;
-    private string? _liveDetail;
+    private readonly Dictionary<Guid, LiveAttemptState> _liveAttempts = new();
     private readonly List<string> _logLines = [];
     private string _logFilter = "all";
     private CancellationTokenSource? _cts;
@@ -295,12 +371,64 @@ else
         {
             _error = null;
             _job = await JobService.GetJobDetailAsync(Id);
+            if (_job?.Summary.ActiveAttempts is { } attempts)
+            {
+                var valid = new HashSet<Guid>();
+                foreach (var att in attempts)
+                {
+                    valid.Add(att.AttemptId);
+                    if (att.CurrentSample.HasValue && att.TotalSamples is > 0)
+                    {
+                        _liveAttempts[att.AttemptId] = new LiveAttemptState(att.CurrentFrame, att.CurrentSample, att.TotalSamples);
+                    }
+                }
+
+                foreach (var stale in _liveAttempts.Keys.Where(id => !valid.Contains(id)).ToList())
+                {
+                    _liveAttempts.Remove(stale);
+                }
+            }
         }
         catch (Exception ex)
         {
             _error = ex.Message;
         }
     }
+
+    private LiveAttemptState GetLiveAttemptState(ActiveAttemptSummaryDto att)
+    {
+        if (_liveAttempts.TryGetValue(att.AttemptId, out var live))
+        {
+            return new LiveAttemptState(
+                live.Frame ?? att.CurrentFrame,
+                live.CurrentSample ?? att.CurrentSample,
+                live.TotalSamples ?? att.TotalSamples);
+        }
+
+        return new LiveAttemptState(att.CurrentFrame, att.CurrentSample, att.TotalSamples);
+    }
+
+    private double ComputeLiveJobProgress(JobSummaryDto job, IReadOnlyList<ActiveAttemptSummaryDto> activeAttempts)
+    {
+        if (job.Status == "Completed") return 100.0;
+        if (job.TotalFrames <= 0) return 0.0;
+
+        double activeFraction = 0;
+        foreach (var att in activeAttempts)
+        {
+            var state = GetLiveAttemptState(att);
+            if (state.CurrentSample.HasValue && state.TotalSamples is > 0)
+            {
+                activeFraction += Math.Clamp((double)state.CurrentSample.Value / state.TotalSamples.Value, 0.0, 0.99);
+            }
+        }
+
+        var pct = (job.CompletedFrames + activeFraction) / job.TotalFrames * 100.0;
+        return Math.Round(Math.Clamp(pct, 0.0, 99.9), 1);
+    }
+
+    private static string FormatCssPercent(double pct)
+        => $"{Math.Clamp(pct, 0.0, 100.0).ToString("0.#", CultureInfo.InvariantCulture)}%";
 
     private async Task LoadLogsAsync()
     {
@@ -332,21 +460,15 @@ else
 
                     await InvokeAsync(StateHasChanged);
                 }
-                else if (ev.EventType == LiveEventTypes.Progress)
+                else if (ev.EventType == LiveEventTypes.Progress && ev.AttemptId.HasValue)
                 {
-                    _liveProgress = ev.JobProgressPercent;
-                    if (ev.FrameNumber.HasValue && ev.CurrentSample.HasValue && ev.TotalSamples.HasValue)
-                    {
-                        _liveDetail = $"Frame {ev.FrameNumber} – Sample {ev.CurrentSample}/{ev.TotalSamples}";
-                    }
-
+                    _liveAttempts[ev.AttemptId.Value] = new LiveAttemptState(ev.FrameNumber, ev.CurrentSample, ev.TotalSamples);
                     await InvokeAsync(StateHasChanged);
                 }
                 else
                 {
                     await InvokeAsync(async () =>
                     {
-                        _liveProgress = null;
                         await LoadDetailAsync();
                         StateHasChanged();
                     });

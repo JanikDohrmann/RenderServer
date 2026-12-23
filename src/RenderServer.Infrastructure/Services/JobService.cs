@@ -777,6 +777,29 @@ public sealed class JobService : IJobService
             .Take(pageSize)
             .ToListAsync(cancellationToken);
 
+        var activeJobIds = jobs
+            .Where(j => j.Status is RenderJobStatus.Running or RenderJobStatus.Cancelling)
+            .Select(j => j.Id)
+            .ToList();
+
+        if (activeJobIds.Count > 0)
+        {
+            var activeTasks = await db.Tasks
+                .AsNoTracking()
+                .Include(t => t.Attempts)
+                .Where(t => activeJobIds.Contains(t.JobId) && t.Status == RenderTaskStatus.Running)
+                .ToListAsync(cancellationToken);
+
+            var tasksByJob = activeTasks.GroupBy(t => t.JobId).ToDictionary(g => g.Key, g => g.ToList());
+            foreach (var job in jobs)
+            {
+                if (tasksByJob.TryGetValue(job.Id, out var list))
+                {
+                    job.Tasks = list;
+                }
+            }
+        }
+
         var items = jobs.Select(MapToSummary).ToList();
         return new PagedResult<JobSummaryDto>(items, total, page, pageSize);
     }
@@ -1231,7 +1254,44 @@ public sealed class JobService : IJobService
             .Distinct()
             .Count();
         var totalFrames = job.TotalRequestedFrameCount;
-        var progress = FramePlanner.CalculateJobProgress(job.Status, totalFrames, completedFrames, 0);
+
+        var activeAttempts = new List<ActiveAttemptSummaryDto>();
+        double activeFractionalFrames = 0;
+        foreach (var task in job.Tasks.Where(t => t.Status == RenderTaskStatus.Running).OrderBy(t => t.SequenceNumber))
+        {
+            var runningAttempt = task.ActiveAttemptId.HasValue
+                ? task.Attempts.FirstOrDefault(a => a.Id == task.ActiveAttemptId.Value)
+                : task.Attempts.FirstOrDefault(a => a.Status == RenderAttemptStatus.Running);
+            if (runningAttempt is null)
+            {
+                continue;
+            }
+
+            var live = _progressReporter.GetLatestAttemptProgress(runningAttempt.Id);
+            var frames = task.GetFrameNumbers();
+            var currentFrame = live?.FrameNumber ?? task.CurrentFrame ?? (frames.Count > 0 ? frames[0] : null);
+            var currentSample = live?.CurrentSample;
+            var totalSamples = live?.TotalSamples;
+
+            if (currentSample.HasValue && totalSamples is > 0)
+            {
+                activeFractionalFrames += Math.Clamp((double)currentSample.Value / totalSamples.Value, 0.0, 0.99);
+            }
+
+            activeAttempts.Add(new ActiveAttemptSummaryDto(
+                task.Id,
+                runningAttempt.Id,
+                task.SequenceNumber,
+                string.IsNullOrWhiteSpace(runningAttempt.NodeNameSnapshot) ? "Lokal (Controller)" : runningAttempt.NodeNameSnapshot,
+                runningAttempt.NodeId.HasValue,
+                currentFrame,
+                frames,
+                runningAttempt.StartedAtUtc,
+                currentSample,
+                totalSamples));
+        }
+
+        var progress = FramePlanner.CalculateJobProgress(job.Status, totalFrames, completedFrames, activeFractionalFrames);
         double? eta = job.Status is RenderJobStatus.Running or RenderJobStatus.Queued
             ? _progressReporter.GetEstimatedRemainingSeconds(job.Id, Math.Max(0, totalFrames - completedFrames))
             : null;
@@ -1258,7 +1318,8 @@ public sealed class JobService : IJobService
             job.QueuedAtUtc,
             job.StartedAtUtc,
             job.CompletedAtUtc,
-            job.ErrorMessage);
+            job.ErrorMessage,
+            activeAttempts);
     }
 
     private JobDetailDto MapToDetail(RenderJob job)

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-23
+
+### Added
+
+- **Live Multi-Worker Dashboard Visualization:**
+  - Added per-worker live progress cards (`ActiveAttemptSummaryDto`) to the main dashboard (`Home.razor`) and job detail view (`JobDetail.razor`) showing each active local and remote worker (`Local` vs. `Remote` badge), current frame, live sample progress bar, and combined multi-worker job progress.
+  - Persisted latest per-attempt sample progress snapshots in `IRenderProgressReporter` so live worker progress stays visible across page reloads and navigation.
+
+### Changed
+
+- Unified the default Blender profile key in `RenderServer.NodeAgent/appsettings.json` to `"5.3"` so it matches `RenderServer.Web/appsettings.json` out of the box.
+
+### Fixed
+
+- **Large OpenEXR Header Validation:** Rewrote `ImageHeaderInspector.InspectExrFullAsync` to stream OpenEXR header attributes directly from disk (supporting arbitrarily large metadata/Cryptomatte/preview attributes, multi-part EXR headers, and OpenEXR 3.4 HTJ2K compressions) instead of capping header reads at 128 KiB, which previously caused valid Blender 5.3 production EXR frames to be rejected with `OpenEXR-Headerattribut abgeschnitten.`.
+- **Windows Scene Cache Commit Resilience:** Shortened `NodeSceneCache` staging directory names (`.tmp_<8hex>`), added escalating retry backoff on `Directory.Move` when Windows Defender or Windows Search Indexer briefly holds file handles, added a safe copy-then-`.ready`-commit fallback, and added automatic cleanup of stale `.tmp_*` directories.
+- **Dashboard Progress Bar Locale Bug:** Formatted CSS progress bar widths using `CultureInfo.InvariantCulture` in `Home.razor` and `JobDetail.razor` so non-English locales (e.g., `de-DE` decimal commas like `width:4,5%`) no longer cause progress bars to render at 100% width.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
@@ -60,5 +78,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/JanikDohrmann/RenderServer/releases/tag/v1.0.0

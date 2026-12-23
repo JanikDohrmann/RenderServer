@@ -153,10 +153,45 @@ h2 { font-size: 1.2rem; margin-bottom: 12px; }
     overflow: hidden;
     border: 1px solid var(--border);
 }
+.progress-track-sm {
+    height: 6px;
+}
 .progress-fill {
     height: 100%;
     background: linear-gradient(90deg, var(--accent), #fbbf24);
     transition: width 0.25s ease;
+}
+.progress-fill-remote {
+    background: linear-gradient(90deg, var(--info), #60a5fa);
+}
+
+.worker-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+}
+.worker-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.worker-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 0.85rem;
+}
+.badge-local {
+    background: rgba(245, 121, 42, 0.18);
+    color: var(--accent-hover);
+}
+.badge-remote {
+    background: rgba(56, 189, 248, 0.18);
+    color: var(--info);
 }
 
 .form-group { margin-bottom: 14px; }

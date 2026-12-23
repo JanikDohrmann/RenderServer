@@ -140,6 +140,41 @@ public sealed class StorageAndSecurityTests : IDisposable
     }
 
     [Fact]
+    public async Task ImageHeaderInspector_ValidatesLargeHeaderAndMultiPartOpenExr_AndRejectsTruncatedLargeHeader()
+    {
+        // Regression test: real Blender 5.3 production EXRs (e.g. with large Cryptomatte manifests or previews)
+        // can exceed the legacy 128 KiB probe buffer. Streaming header inspection MUST validate them cleanly.
+        var largeExrBytes = BuildValidCompleteExr(1920, 1200, largeMetadataBytes: 262_144);
+        var largeExrPath = Path.Combine(_tempDir, "large_header.exr");
+        await File.WriteAllBytesAsync(largeExrPath, largeExrBytes);
+
+        var largeRes = await ImageHeaderInspector.InspectAsync(largeExrPath, RenderOutputFormat.OpenExr);
+        Assert.True(largeRes.IsValid, largeRes.ErrorMessage);
+        Assert.Equal(1920, largeRes.Width);
+        Assert.Equal(1200, largeRes.Height);
+
+        // Truncating a large-header EXR inside the large attribute MUST still be rejected
+        var truncatedHeaderPath = Path.Combine(_tempDir, "truncated_large_header.exr");
+        await File.WriteAllBytesAsync(truncatedHeaderPath, largeExrBytes[..150_000]);
+        Assert.False((await ImageHeaderInspector.InspectAsync(truncatedHeaderPath, RenderOutputFormat.OpenExr)).IsValid);
+
+        // Truncating the final scanline chunk of a large-header EXR MUST still be rejected
+        var truncatedBodyPath = Path.Combine(_tempDir, "truncated_large_body.exr");
+        await File.WriteAllBytesAsync(truncatedBodyPath, largeExrBytes[..^4]);
+        Assert.False((await ImageHeaderInspector.InspectAsync(truncatedBodyPath, RenderOutputFormat.OpenExr)).IsValid);
+
+        // Multi-part EXR (bit 0x1000) with two headers and large attribute
+        var multiPartExrBytes = BuildValidMultiPartExr(1280, 720, largeMetadataBytes: 200_000);
+        var multiPartPath = Path.Combine(_tempDir, "multipart.exr");
+        await File.WriteAllBytesAsync(multiPartPath, multiPartExrBytes);
+
+        var multiPartRes = await ImageHeaderInspector.InspectAsync(multiPartPath, RenderOutputFormat.OpenExr);
+        Assert.True(multiPartRes.IsValid, multiPartRes.ErrorMessage);
+        Assert.Equal(1280, multiPartRes.Width);
+        Assert.Equal(720, multiPartRes.Height);
+    }
+
+    [Fact]
     public async Task LocalJobStorage_VerifyAndPublishFrame_UsesImmutableUploadScopedPaths_AndPreventsCrossAttemptContamination()
     {
         var storage = new LocalJobStorage(
@@ -352,11 +387,20 @@ public sealed class StorageAndSecurityTests : IDisposable
         return crc ^ 0xFFFFFFFFu;
     }
 
-    public static byte[] BuildValidCompleteExr(int width, int height)
+    public static byte[] BuildValidCompleteExr(int width, int height, int largeMetadataBytes = 0)
     {
         using var ms = new MemoryStream();
         ms.Write([0x76, 0x2F, 0x31, 0x01]); // Magic
         ms.Write([0x02, 0x00, 0x00, 0x00]); // Version 2, single-part scanline
+
+        if (largeMetadataBytes > 0)
+        {
+            ms.Write(Encoding.ASCII.GetBytes("cryptomatte/manifest\0string\0"));
+            WriteInt32Le(ms, largeMetadataBytes);
+            var payload = new byte[largeMetadataBytes];
+            Array.Fill(payload, (byte)'A');
+            ms.Write(payload);
+        }
 
         // compression = 0 (NO_COMPRESSION => 1 scanline per block)
         ms.Write(Encoding.ASCII.GetBytes("compression\0compression\0"));
@@ -394,6 +438,44 @@ public sealed class StorageAndSecurityTests : IDisposable
             ms.Write(new byte[16]);
         }
 
+        return ms.ToArray();
+    }
+
+    public static byte[] BuildValidMultiPartExr(int width, int height, int largeMetadataBytes = 0)
+    {
+        using var ms = new MemoryStream();
+        ms.Write([0x76, 0x2F, 0x31, 0x01]); // Magic
+        var versionBuf = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(versionBuf, 2u | 0x1000u); // Version 2, multi-part
+        ms.Write(versionBuf);
+
+        // Part 0 header
+        if (largeMetadataBytes > 0)
+        {
+            ms.Write(Encoding.ASCII.GetBytes("cryptomatte/manifest\0string\0"));
+            WriteInt32Le(ms, largeMetadataBytes);
+            var payload = new byte[largeMetadataBytes];
+            Array.Fill(payload, (byte)'M');
+            ms.Write(payload);
+        }
+
+        ms.Write(Encoding.ASCII.GetBytes("dataWindow\0box2i\0"));
+        WriteInt32Le(ms, 16);
+        WriteInt32Le(ms, 0);
+        WriteInt32Le(ms, 0);
+        WriteInt32Le(ms, width - 1);
+        WriteInt32Le(ms, height - 1);
+        ms.WriteByte(0); // End of part 0 header
+
+        // Part 1 header
+        ms.Write(Encoding.ASCII.GetBytes("name\0string\0"));
+        WriteInt32Le(ms, 5);
+        ms.Write(Encoding.ASCII.GetBytes("part1"));
+        ms.WriteByte(0); // End of part 1 header
+
+        // End of multi-part header list
+        ms.WriteByte(0);
+        ms.Write(new byte[32]);
         return ms.ToArray();
     }
 

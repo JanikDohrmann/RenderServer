@@ -11,10 +11,28 @@ public sealed class RenderProgressReporter : IRenderProgressReporter
     private readonly ConcurrentDictionary<Guid, Channel<JobLiveEventDto>> _allSubscribers = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, Channel<JobLiveEventDto>>> _jobSubscribers = new();
     private readonly ConcurrentDictionary<Guid, Queue<double>> _frameDurations = new();
+    private readonly ConcurrentDictionary<Guid, AttemptProgressSnapshot> _latestAttemptProgress = new();
     private const int MaxDurationSamples = 20;
 
     public Task PublishAsync(JobLiveEventDto liveEvent, CancellationToken cancellationToken = default)
     {
+        if (liveEvent.AttemptId.HasValue)
+        {
+            if (liveEvent.EventType == LiveEventTypes.Progress)
+            {
+                _latestAttemptProgress[liveEvent.AttemptId.Value] = new AttemptProgressSnapshot(
+                    liveEvent.JobId,
+                    liveEvent.AttemptId.Value,
+                    liveEvent.FrameNumber,
+                    liveEvent.CurrentSample,
+                    liveEvent.TotalSamples,
+                    liveEvent.TimestampUtc);
+            }
+            else if (liveEvent.EventType == LiveEventTypes.ArtifactPublished)
+            {
+                _latestAttemptProgress.TryRemove(liveEvent.AttemptId.Value, out _);
+            }
+        }
         if (_jobSubscribers.TryGetValue(liveEvent.JobId, out var subscribers))
         {
             foreach (var channel in subscribers.Values)
@@ -135,7 +153,17 @@ public sealed class RenderProgressReporter : IRenderProgressReporter
     public void ClearJobMetrics(Guid jobId)
     {
         _frameDurations.TryRemove(jobId, out _);
+        foreach (var kv in _latestAttemptProgress)
+        {
+            if (kv.Value.JobId == jobId)
+            {
+                _latestAttemptProgress.TryRemove(kv.Key, out _);
+            }
+        }
     }
+
+    public AttemptProgressSnapshot? GetLatestAttemptProgress(Guid attemptId)
+        => _latestAttemptProgress.TryGetValue(attemptId, out var snap) ? snap : null;
 }
 
 public sealed class JobValidationQueue : IJobValidationQueue

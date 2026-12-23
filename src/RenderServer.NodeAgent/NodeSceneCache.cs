@@ -59,7 +59,7 @@ public sealed class NodeSceneCache
             {
                 EvictIfNeeded(excludeHash: normalizedSha);
 
-                var stageDir = Path.Combine(_cacheRoot, $".tmp_{normalizedSha}_{Guid.NewGuid():N}");
+                var stageDir = Path.Combine(_cacheRoot, $".tmp_{Guid.NewGuid():N}"[..13]);
                 Directory.CreateDirectory(stageDir);
                 try
                 {
@@ -95,12 +95,7 @@ public sealed class NodeSceneCache
 
                     await File.WriteAllTextAsync(Path.Combine(stageDir, ".ready"), DateTime.UtcNow.ToString("O"), cancellationToken);
 
-                    if (Directory.Exists(entryDir))
-                    {
-                        TryDeleteDirectory(entryDir);
-                    }
-
-                    Directory.Move(stageDir, entryDir);
+                    await CommitStageDirectoryAsync(stageDir, entryDir, cancellationToken);
                 }
                 catch
                 {
@@ -185,6 +180,8 @@ public sealed class NodeSceneCache
     {
         try
         {
+            CleanupStaleTempDirectories();
+
             var maxCacheBytes = (long)(_options.MaxCacheSizeGb * 1024 * 1024 * 1024);
             var minFreeBytes = (long)(_options.MinFreeDiskSpaceGb * 1024 * 1024 * 1024);
 
@@ -282,6 +279,109 @@ public sealed class NodeSceneCache
         await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         var hash = await SHA256.HashDataAsync(fs, ct);
         return Convert.ToHexStringLower(hash);
+    }
+
+    private async Task CommitStageDirectoryAsync(string stageDir, string entryDir, CancellationToken cancellationToken)
+    {
+        int[] retryDelaysMs = [100, 250, 500, 750, 1000, 1500];
+        Exception? lastError = null;
+
+        for (var attempt = 0; attempt <= retryDelaysMs.Length; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                if (Directory.Exists(entryDir))
+                {
+                    TryDeleteDirectory(entryDir);
+                }
+
+                Directory.Move(stageDir, entryDir);
+                return;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                lastError = ex;
+                if (attempt < retryDelaysMs.Length)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "Cache-Verzeichnis {StageDir} konnte nicht sofort verschoben werden (Versuch {Attempt}/{Max}). Neuer Versuch nach {DelayMs} ms.",
+                        stageDir,
+                        attempt + 1,
+                        retryDelaysMs.Length + 1,
+                        retryDelaysMs[attempt]);
+                    await Task.Delay(retryDelaysMs[attempt], cancellationToken);
+                }
+            }
+        }
+
+        // Fallback when Windows Defender / Search Indexer keeps a read handle on stageDir:
+        // copy all files except .ready into entryDir, then write .ready last as the commit marker.
+        _logger.LogWarning(
+            lastError,
+            "Atomares Verschieben von {StageDir} nach {EntryDir} fehlgeschlagen (häufig durch Windows Defender oder Indexdienst in Downloads/Benutzerordnern). Fallback auf Kopier-Commit.",
+            stageDir,
+            entryDir);
+
+        if (Directory.Exists(entryDir))
+        {
+            TryDeleteDirectory(entryDir);
+        }
+
+        CopyDirectoryExcludingReadyMarker(stageDir, entryDir);
+        await File.WriteAllTextAsync(Path.Combine(entryDir, ".ready"), DateTime.UtcNow.ToString("O"), cancellationToken);
+        TryDeleteDirectory(stageDir);
+    }
+
+    private static void CopyDirectoryExcludingReadyMarker(string sourceDir, string destinationDir)
+    {
+        Directory.CreateDirectory(destinationDir);
+
+        foreach (var subDir in Directory.EnumerateDirectories(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(sourceDir, subDir);
+            Directory.CreateDirectory(Path.Combine(destinationDir, rel));
+        }
+
+        foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(sourceDir, file);
+            if (string.Equals(rel, ".ready", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var targetFile = Path.Combine(destinationDir, rel);
+            var parent = Path.GetDirectoryName(targetFile);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            File.Copy(file, targetFile, overwrite: true);
+        }
+    }
+
+    private void CleanupStaleTempDirectories()
+    {
+        try
+        {
+            var cutoffUtc = DateTime.UtcNow.AddHours(-1);
+            foreach (var dir in Directory.EnumerateDirectories(_cacheRoot, ".tmp_*"))
+            {
+                try
+                {
+                    if (Directory.GetLastWriteTimeUtc(dir) < cutoffUtc)
+                    {
+                        TryDeleteDirectory(dir);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     private static void TryDeleteDirectory(string path)
