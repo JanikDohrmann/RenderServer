@@ -1,6 +1,7 @@
 # Build & IDE
 bin/
 obj/
+dist/
 .vs/
 .vscode/
 .idea/

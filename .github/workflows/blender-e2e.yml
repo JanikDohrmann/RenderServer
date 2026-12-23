@@ -1,0 +1,68 @@
+name: Blender E2E Smoke Test
+
+on:
+  schedule:
+    # Weekly Monday at 03:00 UTC
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      blender_series:
+        description: 'Blender release series directory (e.g. Blender4.5)'
+        required: true
+        default: 'Blender4.5'
+      blender_version:
+        description: 'Blender full version (e.g. 4.5.0)'
+        required: true
+        default: '4.5.0'
+
+jobs:
+  blender-cli-e2e:
+    name: Real Blender CPU Render E2E (EXR + PNG Preview)
+    runs-on: ubuntu-latest
+    env:
+      BLENDER_SERIES: ${{ inputs.blender_series || 'Blender4.5' }}
+      BLENDER_VERSION: ${{ inputs.blender_version || '4.5.0' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install headless Blender runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-6 libxi6 libxrender1 libxxf86vm1 libxfixes3 \
+            libgl1 libsm6 libgomp1 libxkbcommon0 xz-utils
+
+      - name: Cache Blender portable build
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blender-e2e/${{ env.BLENDER_VERSION }}
+          key: blender-linux-x64-${{ env.BLENDER_VERSION }}
+
+      - name: Download Blender portable (if not cached)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.cache/blender-e2e/${BLENDER_VERSION}"
+          URL="https://download.blender.org/release/${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Downloading $URL"
+          curl -fSL "$URL" -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz --strip-components=1 -C "$HOME/.cache/blender-e2e/${BLENDER_VERSION}"
+          rm -f /tmp/blender.tar.xz
+
+      - name: Run real Blender CLI integration test
+        env:
+          BLENDER_TEST_EXE: ${{ runner.home }}/.cache/blender-e2e/${{ env.BLENDER_VERSION }}/blender
+          BLENDER_TEST_VERSION_PREFIX: ${{ env.BLENDER_VERSION }}
+        run: |
+          "$BLENDER_TEST_EXE" --version
+          dotnet test tests/RenderServer.IntegrationTests/RenderServer.IntegrationTests.csproj \
+            --configuration Release \
+            --filter "FullyQualifiedName~BlenderCliIntegrationTests" \
+            --verbosity normal

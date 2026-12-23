@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using RenderServer.Application.Options;
@@ -264,5 +265,19 @@ public sealed class MultiNodeUnitTests : IDisposable
         Assert.Equal(TimeSpan.FromSeconds(2), guard2.SafetyMargin);
         Assert.Equal(TimeSpan.FromSeconds(3), guard2.SafeLifetime);
         Assert.False(guard2.IsExpired());
+    }
+
+    [Fact]
+    public void EfCoreModel_HasNoPendingModelChangesComparedToMigrationsSnapshot()
+    {
+        var dbPath = Path.Combine(_tempDir, "model_check.db");
+        var options = new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<RenderServer.Infrastructure.Persistence.RenderServerDbContext>()
+            .UseSqlite($"Data Source={dbPath};Pooling=False")
+            .Options;
+
+        using var db = new RenderServer.Infrastructure.Persistence.RenderServerDbContext(options);
+        Assert.False(
+            Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions.HasPendingModelChanges(db.Database),
+            "RenderServerDbContext has model changes not captured in EF Core migrations / ModelSnapshot.");
     }
 }
