@@ -12,8 +12,17 @@ public sealed class BlenderOptions
     [Range(1, 60)]
     public int ValidationTimeoutMinutes { get; set; } = 5;
 
-    [Range(1, 1440)]
-    public int TaskTimeoutMinutes { get; set; } = 120;
+    /// <summary>
+    /// Optional fixed overall timeout per task in minutes (0 = disabled, uses PerFrameTimeoutMinutes * pending frames instead).
+    /// </summary>
+    [Range(0, 10080)]
+    public int TaskTimeoutMinutes { get; set; } = 0;
+
+    /// <summary>
+    /// Safety ceiling per pending frame in minutes when TaskTimeoutMinutes is 0 (0 = rely solely on StallTimeoutMinutes).
+    /// </summary>
+    [Range(0, 1440)]
+    public int PerFrameTimeoutMinutes { get; set; } = 360;
 
     [Range(0, 720)]
     public int StallTimeoutMinutes { get; set; } = 30;

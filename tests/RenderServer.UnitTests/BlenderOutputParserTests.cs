@@ -41,4 +41,19 @@ public sealed class BlenderOutputParserTests
         var ver = BlenderOutputParser.TryParseVersion("Blender 5.3.1\n\tbuild date: 2026-10-01");
         Assert.Equal("5.3.1", ver);
     }
+
+    [Fact]
+    public void ComputeEffectiveTaskTimeoutMinutes_RespectsFixedPerFrameAndUnlimitedModes()
+    {
+        // Explicit fixed TaskTimeoutMinutes always wins
+        Assert.Equal(90, BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(90, 360, 4));
+
+        // TaskTimeoutMinutes=0 scales PerFrameTimeoutMinutes by pending frame count (capped at 7 days)
+        Assert.Equal(360, BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(0, 360, 1));
+        Assert.Equal(1440, BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(0, 360, 4));
+        Assert.Equal(10080, BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(0, 360, 100));
+
+        // Both 0 disables hard task timeout (relying solely on StallTimeoutMinutes)
+        Assert.Null(BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(0, 0, 4));
+    }
 }

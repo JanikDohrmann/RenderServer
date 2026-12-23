@@ -252,7 +252,14 @@ public sealed class BlenderProcessRunner : IRenderExecutor
         var timedOut = false;
 
         using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(userCancelToken, hostShutdownToken);
-        executionCts.CancelAfter(TimeSpan.FromMinutes(_options.TaskTimeoutMinutes));
+        var effectiveTimeoutMinutes = ComputeEffectiveTaskTimeoutMinutes(
+            _options.TaskTimeoutMinutes,
+            _options.PerFrameTimeoutMinutes,
+            task.PendingFrames.Count);
+        if (effectiveTimeoutMinutes.HasValue)
+        {
+            executionCts.CancelAfter(TimeSpan.FromMinutes(effectiveTimeoutMinutes.Value));
+        }
 
         var dedicatedPassword = string.IsNullOrWhiteSpace(_options.ExecutionUsername)
             ? null
@@ -472,7 +479,7 @@ public sealed class BlenderProcessRunner : IRenderExecutor
         {
             return new RenderExecutionResult(
                 false, false, true, proc.TryGetExitCode(), deviceInfoJson, effectiveSettingsJson,
-                $"Task überschritt die maximale Laufzeit von {_options.TaskTimeoutMinutes} Minuten.");
+                $"Task überschritt die maximale Laufzeit von {effectiveTimeoutMinutes ?? _options.TaskTimeoutMinutes} Minuten.");
         }
 
         // Re-check all expected output files after process exit regardless of log parsing
@@ -538,6 +545,22 @@ public sealed class BlenderProcessRunner : IRenderExecutor
         {
             await onLine(line);
         }
+    }
+
+    public static int? ComputeEffectiveTaskTimeoutMinutes(int taskTimeoutMinutes, int perFrameTimeoutMinutes, int pendingFrameCount)
+    {
+        if (taskTimeoutMinutes > 0)
+        {
+            return taskTimeoutMinutes;
+        }
+
+        if (perFrameTimeoutMinutes > 0)
+        {
+            var scaled = (long)perFrameTimeoutMinutes * Math.Max(1, pendingFrameCount);
+            return (int)Math.Min(10080L, scaled);
+        }
+
+        return null;
     }
 
     private static async Task MonitorStallAsync(
