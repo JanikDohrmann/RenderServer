@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-23
+
 ### Added
 
 - Allowed manual retry of individual or all `Failed` tasks while a multi-node job is still `Running` or `Queued` (`JobService.RetryJobAsync`, `SqliteRenderTaskQueue.RequeueFailedTasksAsync`, and `JobDetail.razor`), keeping active sibling tasks untouched and preserving `Running` job state atomically under `_reservationLock`.
@@ -14,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Replaced 4 KiB default `SHA256.HashDataAsync(Stream)` reads with 1 MiB sequential `IncrementalHash` streaming in `LocalJobStorage` and `NodeSceneCache` to prevent multi-GB `.blend` verification during remote task claims from stalling under heavy local CPU load.
+- Replaced 4 KiB default `SHA256.HashDataAsync(Stream)` reads with 1 MiB sequential `IncrementalHash` streaming in `LocalJobStorage`, `NodeSceneCache`, and `NodeControllerClient` to prevent multi-GB `.blend` verification and frame uploads from stalling under heavy local CPU load.
 
 ## [1.0.1] - 2026-12-23
 
@@ -87,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/JanikDohrmann/RenderServer/releases/tag/v1.0.0
