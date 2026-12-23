@@ -1,0 +1,61 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **Core Single- & Multi-Node Architecture (.NET 10 `.slnx`):**
+  - 9-project solution (`Contracts`, `Domain`, `Application`, `Execution`, `Infrastructure`, `Web`, `NodeAgent`, `UnitTests`, `IntegrationTests`) with centralized package management (`Directory.Packages.props`) and shared analyzer/build settings (`Directory.Build.props`).
+  - Reusable `RenderServer.Execution` library decoupling Blender process execution, profile probing, output parsing, ZIP extraction, `.blend` header validation, and PNG/EXR image inspection from EF Core and SQLite.
+- **Controller & REST / Node APIs (`RenderServer.Web`):**
+  - Client REST API (`/api/jobs/**`, `/api/system/**`) protected by individually revocable `X-Api-Key` tokens, Server-Sent Events (`/api/jobs/{id}/events`), streaming scene uploads (`.blend` / `.zip`), single-frame and streaming ZIP downloads, and health endpoints (`/health/live`, `/health/ready`).
+  - Publicly accessible interactive OpenAPI / Scalar documentation at `/docs` and `/openapi/v1.json`.
+  - Multi-node pull-based Node API (`/api/nodes/**`) protected by `NodeOnly` (`X-Node-Token`, `rsn_` prefix) with atomic render and validation task claiming, shared per-node slot budgets, sliding monotonic lease renewal, fenced multipart frame uploads, and idempotent completion.
+  - Controller-only deployment mode (`MultiNode:EnableLocalRenderWorker = false`) allowing the controller to run without any local Blender installation by resolving remote node profiles via `IBlenderProfileCatalog`.
+- **Standalone Distributed Worker (`RenderServer.NodeAgent`):**
+  - Cross-platform Windows Service / Linux `systemd` worker agent communicating exclusively over HTTPS.
+  - Independent in-memory client-side lease watchdog with monotonic send-timestamp tracking, dynamic first-heartbeat scheduling, and live adoption of updated controller timing parameters (`LeaseDurationSeconds`, `HeartbeatIntervalSeconds`, `SelfFenceSafetyMarginSeconds`).
+  - Content-addressed canonical LRU scene cache (`cache/<sha256>/scene.blend` and verified ZIP extraction) with download deduplication and per-attempt isolated working directories.
+- **Blazor Interactive Server Dashboard:**
+  - Team cookie-authenticated dashboard with live queue monitoring, job creation with streaming drag-and-drop uploads, job detail view with EXR/PNG preview gallery, filterable Blender logs, manual per-task retries, system status page, and `/nodes` fleet management (separate connectivity vs. scheduling mode, drain/resume/disable, and node token onboarding).
+  - Local start time, end time, and duration display for historical jobs and individual tasks (with UTC tooltips).
+- **Persistence, Integrity & Recovery:**
+  - SQLite persistence with EF Core 10 (`WAL`, `busy_timeout`, `foreign_keys=ON`), explicit migrations, and mandatory verified native SQLite `BackupDatabase()` + `PRAGMA integrity_check` before every pending migration with backup rotation.
+  - Persistent `ArtifactIntegrityStatus` (`Valid`, `Unverified`, `QuarantinePending`, `Quarantined`, `Missing`, `Corrupted`) enforced across downloads, ZIP exports, progress reporting, retries, and startup recovery.
+  - Immutable per-attempt and per-upload artifact paths (`output/attempts/{attemptId}/{uploadId}/...`) with `ActiveUploadRegistry` orphan-cleanup protection and two-phase scene revision commits.
+- **Blender 4.x & 5.x Integration:**
+  - Versioned `render_override.py` supporting both Blender 4.x and 5.x compositor APIs, Cycles backend selection (`Auto`, `GPU`, `OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `CPU`), color-managed PNG preview generation for OpenEXR frames, and strict version/backend consistency policies (`Exact` and `StrictSameBackend` by default, with opt-in `AllowPatchDifference` and `AllowPerNodeBackend`).
+- **CI/CD & Testing:**
+  - 87 automated unit and integration tests (43 unit + 44 integration), including multi-node fencing, lease recovery, legacy migration, crash recovery, EF Core model drift detection, and real Blender CLI rendering.
+  - GitHub Actions workflows for cross-platform CI (`windows-latest` and `ubuntu-latest` with NuGet vulnerability auditing and `-warnaserror`), self-contained Windows/Linux release packaging (`SHA256SUMS.txt` + GitHub Releases), scheduled/manual Blender E2E smoke tests, and grouped `.NET 10`-pinned Dependabot updates.
+
+### Changed
+
+- Updated default relative storage and secret paths (`data/jobs`, `data/renderserver.db`, `secrets/auth.json`, `secrets/dp-keys`, `secrets/node-token.dat`) to forward slashes for cross-platform Windows and Linux compatibility.
+- Eliminated redundant permanent `scene/` working copies for newly uploaded and migrated jobs so local hybrid execution materializes strictly from verified immutable distribution packages (`package/rev_{n}/...`).
+- Enforced `MultiNodeOptions` timing ratio validation on startup (`ValidateOnStart()`).
+
+### Fixed
+
+- Distinguished graceful host shutdown from user cancellation so service restarts mark running attempts as `Interrupted` and requeue pending frames instead of permanently cancelling jobs.
+- Prevented delayed post-commit cleanups, failed re-uploads, or stale legacy migrations from deleting or overwriting newer scene revisions or checksums.
+- Prevented server-side lease renewals (heartbeats and frame uploads) from pulling back already-promised `LeaseExpiresAtUtc` timestamps after controller restarts with shorter lease settings.
+- Verified migrated package SHA-256 checksums before removing legacy `scene/` directories during startup recovery, and treated missing legacy migration sources as job-scoped integrity failures rather than HTTP 404 blockers.
+- Cleaned up orphaned local validation working directories (`validation/{attemptId}`) and superseded package revisions during startup recovery.
+- Fixed quota error size formatting (`:F2`) and dashboard upload size display.
+- Made the locked-file quarantine integration test cross-platform for Linux POSIX `rename()` semantics.
+
+### Security
+
+- Enforced instant live reload and revocation of API keys (`X-Api-Key`) and node tokens (`X-Node-Token`) across separate CLI and running server processes.
+- Added dedicated Windows Blender execution account support with DPAPI-encrypted password storage (`CurrentUser` / `LocalMachine`), restricted process tokens (`CreateRestrictedToken`), mandatory Windows Job Object assignment (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), sanitized environment variables, and `--disable-autoexec`.
+- Enforced full PNG (including CRC-32) and OpenEXR header/integrity validation, strict ZIP path traversal / symlink / ADS / reserved-name rejection, and live disk-quota tracking with concurrent reservations.
+- Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
+- Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
+
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/commits/main

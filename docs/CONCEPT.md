@@ -1,25 +1,25 @@
-# Konzept für den Blender RenderServer mit .NET 10
+# Architecture Concept for the Blender RenderServer (.NET 10)
 
-## 1. Ziele und Grenzen des MVP
+## 1. Goals and MVP Scope
 
-Der Server verwaltet Render-Aufträge im LAN. Ein Auftrag (Job) umfasst eine Szene und die gewünschten Frames. Der Server fasst Frames zu Arbeitspaketen (Tasks) zusammen. Jeder Ausführungsversuch eines Tasks startet einen eigenen Blender-Prozess.
+The server manages Blender render jobs on a local network (LAN). Each job comprises a scene and the requested frames. The server groups frames into work chunks (tasks). Every execution attempt of a task spawns a dedicated Blender process.
 
-| Bereich | Entscheidung |
+| Area | Decision |
 | :--- | :--- |
-| Betrieb | Ein Windows-Rechner, Konsole oder Windows-Dienst. Ein integrierter Worker führt standardmäßig einen Task gleichzeitig aus. |
-| Zugriff | Blazor Web App (Interactive Server) und REST-API über HTTPS. Das Dashboard verwendet ein Anmelde-Cookie, Netzwerk-Clients einen eigenen API-Key. |
-| Eingaben | Einzelne `.blend`-Datei mit gepackten Ressourcen oder `.zip` mit Hauptszene, Texturen und verknüpften Bibliotheken. |
-| Rendering | Cycles mit CPU oder GPU. Nur `Auto` erlaubt den Wechsel auf die CPU. Profile für Blender 4.x und 5.x werden je Installation geprüft. |
-| Ergebnisse | Einzelbilder und Sequenzen als `PNG` oder `OPEN_EXR`, PNG-Vorschauen für beide Formate, Einzel- und ZIP-Download. |
-| Bedienung | Queue mit Prioritäten, Live-Fortschritt, Logs, Abbruch, erneute Ausführung fehlgeschlagener Tasks und automatische Bereinigung. |
+| Operation | Single Windows host, running either in console mode or as a Windows Service. An integrated worker executes one task at a time by default. |
+| Access | Blazor Web App (Interactive Server) and REST API over HTTPS. The dashboard uses a login cookie; network clients use an individual API key. |
+| Inputs | Single `.blend` file with packed assets or a `.zip` archive containing the main scene, textures, and linked libraries. |
+| Rendering | Cycles on CPU or GPU. Only `Auto` allows falling back to CPU. Profiles for Blender 4.x and 5.x are verified per installation. |
+| Outputs | Still images and sequences as `PNG` or `OPEN_EXR`, PNG previews for both formats, single-file and streaming ZIP downloads. |
+| Management | Priority queue, live progress, logs, cancellation, manual retry of failed tasks, and automatic retention cleanup. |
 
-**Vertrauensgrenze.** Der MVP ist für ein Team mit gemeinsamem Zugriff auf alle Jobs und Szenen aus vertrauenswürdigen Quellen ausgelegt. Ein API-Key identifiziert einen Client. Er trennt keine Mandanten. Fremde, nicht vertrauenswürdige Szenen erfordern eine stärkere Isolation, etwa eine eigene virtuelle Maschine pro Auftrag.
+**Trust boundary.** The MVP is designed for a team sharing access to all jobs and scenes originating from trusted sources. An API key identifies a client; it does not enforce multi-tenant isolation. Untrusted third-party scenes require stronger isolation, such as a dedicated virtual machine per job.
 
 ---
 
-## 2. Solution- & Projektstruktur (`.slnx`)
+## 2. Solution & Project Structure (`.slnx`)
 
-Die Solution verwendet `.slnx` und `net10.0`. `Directory.Build.props` bündelt Build-, Nullable- und Analyzer-Einstellungen. `Directory.Packages.props` verwaltet die Paketversionen zentral.
+The solution uses `.slnx` and targets `net10.0`. `Directory.Build.props` centralizes build, nullable, and analyzer settings. `Directory.Packages.props` manages package versions centrally.
 
 ```text
 RenderServer/
@@ -29,14 +29,14 @@ RenderServer/
 ├── docs/
 │   └── CONCEPT.md
 ├── src/
-│   ├── RenderServer.Contracts/        # DTOs, Request/Response-Modelle, Enums, SSE-Event-Typen
-│   ├── RenderServer.Domain/           # RenderJob, RenderTask, RenderAttempt, JobArtifact, JobEvent, Statusregeln
-│   ├── RenderServer.Application/      # Use Cases (Job-, Queue-, Artefakt- & Blender-Profile-Services)
-│   ├── RenderServer.Infrastructure/   # EF Core 10 (SQLite), Streaming-FileStorage, Cycles/Blender-Runner, Worker
-│   └── RenderServer.Web/              # ASP.NET Core 10 Host: Minimal API + Blazor Web-Dashboard + Windows Service
+│   ├── RenderServer.Contracts/        # DTOs, request/response models, enums, SSE event types
+│   ├── RenderServer.Domain/           # RenderJob, RenderTask, RenderAttempt, JobArtifact, JobEvent, state rules
+│   ├── RenderServer.Application/      # Use cases (Job, Queue, Artifact & Blender Profile services)
+│   ├── RenderServer.Infrastructure/   # EF Core 10 (SQLite), streaming FileStorage, Cycles/Blender runner, worker
+│   └── RenderServer.Web/              # ASP.NET Core 10 host: Minimal API + Blazor web dashboard + Windows Service
 └── tests/
-    ├── RenderServer.UnitTests/        # Domain-Logik, Cycles-Override-Skript, Stdout-Parser, Zip-Slip-Schutz
-    └── RenderServer.IntegrationTests/ # API-, Auth- & Pipeline-Tests mit Mock-Runner und echter Blender-Testszene
+    ├── RenderServer.UnitTests/        # Domain logic, Cycles override script, stdout parser, Zip-Slip protection
+    └── RenderServer.IntegrationTests/ # API, auth & pipeline tests with mock runner and real Blender test scene
 ```
 
 ### `RenderServer.slnx`
@@ -57,42 +57,42 @@ RenderServer/
 </Solution>
 ```
 
-### Zuständigkeiten und Erweiterung auf mehrere Rechner
+### Responsibilities and Scaling to Multiple Machines
 
-`Domain` enthält die Statusregeln. `Application` definiert die Anwendungsfälle und Schnittstellen. `Infrastructure` implementiert sie für SQLite, das lokale Dateisystem und Blender. `Web` registriert die Implementierungen und startet den Worker als `BackgroundService`. Dashboard und REST-API rufen dieselben Anwendungsfälle auf.
+`Domain` contains the state rules. `Application` defines use cases and abstractions. `Infrastructure` implements them for SQLite, local disk storage, and Blender. `Web` registers all implementations and runs the worker as a `BackgroundService`. Both the dashboard and the REST API invoke the same application services.
 
-| Schnittstelle in `Application` | Verantwortung im MVP |
+| Interface in `Application` | Responsibility in MVP |
 | :--- | :--- |
-| `IRenderTaskQueue` | Tasks atomar reservieren, Abbruch und Wiederholungen koordinieren, Ergebnisse nur für den aktiven Versuch annehmen. |
-| `IRenderExecutor` | Einen Task mit festgelegten Einstellungen ausführen, Abbruch und Zeitlimits anwenden, Ergebnis melden. |
-| `IJobStorage` | Uploads und Arbeitsverzeichnisse verwalten, geprüfte Frames veröffentlichen, Downloads und Bereinigung koordinieren. |
-| `IBlenderProfileResolver` | Profil, ausführbare Datei, Version und verfügbare Cycles-Geräte ermitteln. |
-| `IRenderProgressReporter` | Fortschritt und Logs mit Job-, Task- und Versuchs-ID an die Anwendung melden. |
+| `IRenderTaskQueue` | Atomically reserve tasks, coordinate cancellation and retries, accept results only for the active attempt. |
+| `IRenderExecutor` | Execute a task with validated settings, enforce cancellation and timeouts, report execution results. |
+| `IJobStorage` | Manage uploads and working directories, publish verified frames, coordinate downloads and retention cleanup. |
+| `IBlenderProfileResolver` | Probe profile executable path, version, and available Cycles devices. |
+| `IRenderProgressReporter` | Report progress and log lines tagged with job, task, and attempt IDs to the application. |
 
-Für mehrere Render-Rechner braucht es zusätzlich einen Worker-Host, authentifizierte Registrierung, regelmäßige Lebenszeichen (Heartbeats) und zeitlich begrenzte Reservierungen (Leases). Der Server ordnet Tasks nach Blender-Version und Hardware zu. Die Worker laden Szenen und Assets über eine Schnittstelle, vergleichen die Prüfsummen und übertragen die Ergebnisse zurück. Nach Ablauf einer Reservierung darf der Server neu vergeben und muss verspätete Ergebnisse des alten Versuchs ablehnen. SQLite und lokale Verzeichnisse bleiben beim Server. Die Worker benötigen weder direkten Datenbankzugriff noch Zugriff auf das Dateisystem des Servers.
+Scaling to multiple render hosts additionally requires a standalone worker host, authenticated registration, periodic heartbeats, and time-bounded leases. The server schedules tasks according to Blender version and hardware capabilities. Workers pull scenes and assets via HTTP, verify checksums, and push rendered frames back. Once a lease expires, the server may reassign the task and must reject late submissions from the old attempt. SQLite and local job storage remain exclusively on the server; workers need neither direct database access nor network filesystem mounts. See [CONCEPT_MULTI_NODE.md](CONCEPT_MULTI_NODE.md) for the full multi-node specification.
 
 ---
 
-## 3. Systemarchitektur
+## 3. System Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Zugriff über das Netzwerk (LAN)"]
-        Browser["Browser (Blazor Web-Dashboard)"]
-        NetClient["Netzwerk-Clients / Skripte (REST + SSE)"]
+    subgraph Clients["LAN Clients"]
+        Browser["Browser (Blazor Web Dashboard)"]
+        NetClient["Network Clients / Scripts (REST + SSE)"]
     end
 
     subgraph Host["RenderServer.Web (.NET 10 / Windows Service)"]
-        Auth["Auth-Layer (Cookie-Login & X-Api-Key)"]
-        Blazor["Blazor Interactive Server und Datei-Endpunkte"]
+        Auth["Auth Layer (Cookie Login & X-Api-Key)"]
+        Blazor["Blazor Interactive Server & File Endpoints"]
         API["Minimal API + OpenAPI + SSE"]
-        App["Application Services & Event-Bus"]
+        App["Application Services & Event Bus"]
         Worker["In-Process RenderWorker (BackgroundService)"]
         DB[("SQLite (EF Core 10)")]
-        Store[("Lokaler Job-Storage (Scenes / Output / Logs)")]
+        Store[("Local Job Storage (Scenes / Output / Logs)")]
     end
 
-    subgraph BlenderHost["Lokale Blender-Installationen"]
+    subgraph BlenderHost["Local Blender Installations"]
         B1["Blender 4.x (Cycles GPU/CPU)"]
         B2["Blender 5.3 / Custom (Cycles GPU/CPU)"]
     end
@@ -103,134 +103,134 @@ flowchart LR
     API --> App
     App --> DB
     App --> Store
-    Worker <-->|"Reservierung, Fortschritt, Ereignisse"| App
-    Worker -->|"liest Szene, prüft PNG/EXR"| Store
-    Worker -->|"CLI, Override-Skript, Log-Parser"| B1
-    Worker -->|"CLI, Override-Skript, Log-Parser"| B2
+    Worker <-->|"Claim, Progress, Events"| App
+    Worker -->|"reads scene, validates PNG/EXR"| Store
+    Worker -->|"CLI, Override Script, Log Parser"| B1
+    Worker -->|"CLI, Override Script, Log Parser"| B2
 ```
 
 ---
 
-## 4. Lebenszyklus eines Render-Auftrags
+## 4. Render Job Lifecycle
 
 ```mermaid
 sequenceDiagram
-    actor User as Browser oder REST-Client
-    participant App as Web und Application
-    participant Store as Job-Storage
+    actor User as Browser or REST Client
+    participant App as Web & Application
+    participant Store as Job Storage
     participant DB as SQLite
     participant Worker as RenderWorker
     participant Blender as Blender CLI
 
-    User->>App: Job anlegen
-    App->>DB: Draft speichern
-    User->>App: Szene hochladen
-    App->>DB: Draft auf Uploading setzen
-    App->>Store: Stream begrenzt schreiben und ggf. entpacken
-    App->>DB: Fertigen Upload verknüpfen, zurück auf Draft
-    App-->>User: Liste möglicher Hauptszenen
-    User->>App: Hauptszene wählen und Job einreihen
-    App->>DB: Draft auf Validating setzen
-    App-->>User: 202 Accepted (Prüflauf im Hintergrund)
-    App->>Store: Szene, Assets und Speicherplatz prüfen
-    App->>DB: Einstellungen und Tasks speichern, Job auf Queued setzen
-    loop Solange Tasks verfügbar sind
-        Worker->>App: Nächsten Task reservieren
-        App->>DB: Task atomar auf Running setzen, Versuch anlegen
-        Worker->>Blender: Ausstehende Frames rendern
-        loop Je Frame
-            Blender-->>Worker: Fortschritt und Speicherhinweis
-            Worker->>App: Fortschritt und Logzeilen melden
-            App-->>User: Dashboard oder SSE aktualisieren
-            Worker->>Store: Frame prüfen und veröffentlichen
-            Worker->>App: Geprüftes Artefakt melden
-            App->>DB: Artefakt eindeutig registrieren
+    User->>App: Create job
+    App->>DB: Save as Draft
+    User->>App: Upload scene
+    App->>DB: Transition Draft to Uploading
+    App->>Store: Stream with size limits and extract if ZIP
+    App->>DB: Attach completed upload, return to Draft
+    App-->>User: List of detected main scene candidates
+    User->>App: Select entry scene and enqueue job
+    App->>DB: Transition Draft to Validating
+    App-->>User: 202 Accepted (background validation)
+    App->>Store: Validate scene, assets, and disk space
+    App->>DB: Persist effective settings & tasks, set Queued
+    loop While queued tasks remain
+        Worker->>App: Claim next task
+        App->>DB: Atomically set task Running, create attempt
+        Worker->>Blender: Render pending frames
+        loop Per frame
+            Blender-->>Worker: Progress and saved-file output
+            Worker->>App: Report progress and log lines
+            App-->>User: Update dashboard or SSE stream
+            Worker->>Store: Verify and publish frame
+            Worker->>App: Register verified artifact
+            App->>DB: Persist unique artifact record
         end
-        Blender-->>Worker: Prozessende
-        Worker->>App: Exit-Code und Frame-Abgleich melden
-        App->>DB: Task abschließen und Jobstatus bestimmen
+        Blender-->>Worker: Process exit
+        Worker->>App: Report exit code & frame reconciliation
+        App->>DB: Complete task and evaluate job status
     end
-    App-->>User: Abschlussstatus und verfügbare Downloads
+    App-->>User: Final status and available downloads
 ```
 
-### 4.1 Status und konkurrierende Aktionen
+### 4.1 States and Concurrent Actions
 
-| Jobstatus | Übergänge und Regeln |
+| Job Status | Transitions and Rules |
 | :--- | :--- |
-| `Draft` | Upload oder Austausch der Szene erlaubt. Einreihen erfordert einen abgeschlossenen Upload. |
-| `Uploading` | Pro Job ist nur ein Upload aktiv. Bei Erfolg ersetzt der neue Upload den bisherigen. Bei Fehler bleibt die vorherige Fassung erhalten. Beide Wege führen zurück zu `Draft`. |
-| `Validating` | Läuft nach `202 Accepted` asynchron im Hintergrund mit eigenem Zeitlimit. Szene, Hauptdatei, Profil, Einstellungen, Frame-Liste und Quoten prüfen. Bei Fehler mit Diagnose zurück zu `Draft`. Bei Erfolg Einstellungen und Tasks zusammen mit `Queued` in einer Transaktion speichern. |
-| `Queued` | Mindestens ein Task wartet, keiner läuft. Reservierung nach Priorität absteigend, dann Einreihungszeit und Task-Reihenfolge aufsteigend. |
-| `Running` | Mindestens ein Task läuft. Nach jedem Task den Jobstatus aus allen Tasks neu bestimmen. Andere Tasks dürfen nach einem einzelnen Fehler weiterlaufen. |
-| `Cancelling` | Abbruchwunsch vor dem Prozessstopp speichern. Keine neuen Reservierungen oder automatischen Wiederholungen zulassen. Wartende Tasks abbrechen und aktive Prozesse beenden. |
-| `Cancelled` | Abbruch abgeschlossen. Bereits veröffentlichte Frames bleiben bis zur Löschung abrufbar. Im MVP endgültig (kein Retry; bei Bedarf als neuer Job einreichen). |
-| `Failed` | Kein wartender oder laufender Task verbleibt und mindestens ein Task ist fehlgeschlagen. Manuelles Retry setzt alle oder ausgewählte fehlgeschlagene Tasks auf `Queued`. |
-| `Completed` | Alle Tasks erfolgreich und für jeden angeforderten Frame liegt genau ein geprüftes Original vor. |
+| `Draft` | Scene upload or replacement is allowed. Enqueueing requires a completed upload. |
+| `Uploading` | Only one active upload per job. On success, the new upload replaces the previous one. On failure, the previously committed revision remains intact. Both paths return to `Draft`. |
+| `Validating` | Runs asynchronously in the background after `202 Accepted` with its own timeout. Verifies scene, entry file, profile, settings, frame list, and quotas. Returns to `Draft` with diagnostics on failure. On success, persists effective settings and tasks together with `Queued` in one transaction. |
+| `Queued` | At least one task is queued and none is running. Claim order: descending priority, then ascending enqueue time and task sequence number. |
+| `Running` | At least one task is running. After every task completion, job status is recalculated across all tasks. Other tasks may continue after an individual task failure. |
+| `Cancelling` | Persist the cancellation request before terminating processes. Reject new claims and automatic retries. Cancel queued tasks and terminate active processes. |
+| `Cancelled` | Cancellation finished. Already published frames remain downloadable until deletion. Terminal in MVP (no retry; resubmit as a new job if needed). |
+| `Failed` | No queued or running tasks remain and at least one task failed. Manual retry resets all or selected failed tasks back to `Queued`. |
+| `Completed` | All tasks succeeded and every requested frame has exactly one verified original artifact. |
 
-Tasks verwenden `Queued`, `Running`, `Completed`, `Failed` und `Cancelled`. Bei einem Abbruch aus `Queued` oder `Running` hat ein bereits gespeichertes `Cancelling` Vorrang vor späteren Erfolgsmeldungen. Ein wiederholter Abbruch ist wirkungslos. Upload und Validierung sperren konkurrierende Änderungen. Wiederholtes Einreihen darf keine neuen Tasks erzeugen.
+Tasks use `Queued`, `Running`, `Completed`, `Failed`, and `Cancelled`. When cancelling from `Queued` or `Running`, a persisted `Cancelling` status always takes precedence over subsequent success reports. Repeated cancellation is idempotent. Uploads and validations lock concurrent mutations. Repeated enqueue calls must never create duplicate tasks.
 
-### 4.2 Aufteilung und Fortschritt
+### 4.2 Frame Chunking and Progress
 
-`FrameStart` und `FrameEnd` sind inklusive. Im MVP gelten `0 ≤ FrameStart ≤ FrameEnd`, `FrameStep ≥ 1` und `ChunkSize ≥ 1` (Frame `0` ist erlaubt, da viele Blender-Szenen und Simulationen bei `0` beginnen). Die Anwendung prüft die Anzahl gegen ein konfiguriertes Maximum, bevor sie die Liste erzeugt. `ChunkSize` zählt angeforderte Frames.
+`FrameStart` and `FrameEnd` are inclusive. The MVP enforces `0 ≤ FrameStart ≤ FrameEnd`, `FrameStep ≥ 1`, and `ChunkSize ≥ 1` (frame `0` is allowed because many Blender scenes and simulations start at `0`). The application validates the total frame count against a configured maximum before materializing the list. `ChunkSize` counts requested frames.
 
-Bei Start 1, Ende 10, Schrittweite 2 und Chunkgröße 3 entstehen die Tasks `[1, 3, 5]` und `[7, 9]`. Der Worker übergibt die jeweils noch fehlenden Nummern explizit an Blender. Bei Simulationen, die von vorherigen Frames abhängen, setzt der MVP vorberechnete und mitgelieferte Caches voraus.
+For start `1`, end `10`, step `2`, and chunk size `3`, the planner produces tasks `[1, 3, 5]` and `[7, 9]`. The worker passes only the remaining unrendered frame numbers explicitly to Blender. For frame-dependent simulations, the MVP assumes pre-baked caches bundled with the scene.
 
-Der Gesamtfortschritt zählt eindeutige veröffentlichte Frames und den geschätzten Anteil der aktuell gerenderten, noch unveröffentlichten Frames. Bezugsgröße ist die angeforderte Frame-Anzahl. Erst `Completed` zeigt 100 %. Die ETA basiert auf gemessenen Frame-Zeiten und bleibt bei unzureichenden Daten offen.
+Overall progress counts unique published frames plus the estimated fraction of currently rendering, unpublished frames relative to the total requested frame count. Only `Completed` reports 100%. ETA is computed from measured frame durations and remains unset until sufficient samples exist.
 
 ---
 
-## 5. Netzwerk-API und Authentifizierung
+## 5. Network API and Authentication
 
-### 5.1 Zugriff im LAN
+### 5.1 LAN Access & Security
 
-- **Transport.** Dashboard, API und SSE verwenden HTTPS mit einem von den Clients akzeptierten Zertifikat. Nur die vorgesehenen LAN-Schnittstellen freigeben.
-- **REST-API.** Alle Routen unter `/api/` prüfen `X-Api-Key`. Pro Client einen zufälligen, einzeln widerrufbaren Schlüssel ausgeben. Nur den Hash und die Kennung speichern. Hashes fester Länge mit `CryptographicOperations.FixedTimeEquals` vergleichen. Keine Schlüssel in URLs oder Logs schreiben.
-- **Dashboard.** Das Passwort beim Einrichten als gesalzenen, versionierten PBKDF2-Hash über den ASP.NET-Core-Passworthasher hinterlegen. Ohne eingerichtete Zugangsdaten bleibt die Anmeldung gesperrt. Fehlversuche begrenzen, Anmelde-Cookie mit `Secure`, `HttpOnly` und `SameSite=Lax` schützen und zeitlich begrenzen. Zustandsändernde Cookie-Formulare verwenden Antiforgery-Schutz.
-- **Geheimnisse.** Weder Setup-Passwort noch API-Keys im Klartext in `appsettings.json` ablegen. Verifikationsdaten und Data-Protection-Schlüssel außerhalb des Job-Speichers mit Zugriffsrechten für den Web-Dienst verwalten. Keine geheimen Umgebungsvariablen an Blender vererben.
-- **Dateitransfer im Browser.** Eigene Cookie-geschützte HTTP-Endpunkte unter `/dashboard/jobs/` für Uploads, Vorschauen und Downloads verwenden. Uploads mit Antiforgery-Token schützen und direkt auf die Festplatte streamen. Der Browser benötigt keinen API-Key. Der Blazor-Circuit überträgt nur Steuerdaten und Ereignisse.
+- **Transport.** Dashboard, API, and SSE use HTTPS with a certificate trusted by clients. Expose only the intended LAN interfaces.
+- **REST API.** All routes under `/api/` require `X-Api-Key`. Issue one random, individually revocable key per client. Persist only the key identifier and SHA-256 hash. Compare fixed-length hashes using `CryptographicOperations.FixedTimeEquals`. Never write keys into URLs or logs.
+- **Dashboard.** Store the team setup password as a salted, versioned PBKDF2 hash using ASP.NET Core's `PasswordHasher`. Login remains locked until credentials are configured. Rate-limit failed attempts, protect the authentication cookie with `Secure`, `HttpOnly`, and `SameSite=Lax`, and enforce session expiration. Protect state-changing cookie forms with antiforgery tokens.
+- **Secrets.** Never store the setup password or API keys in plaintext inside `appsettings.json`. Store credentials and Data Protection keys outside the job storage directory with restricted service permissions. Never inherit secret environment variables into Blender child processes.
+- **Browser file transfers.** Use dedicated cookie-authenticated HTTP endpoints under `/dashboard/jobs/` for uploads, previews, and downloads. Protect uploads with antiforgery tokens and stream directly to disk. The browser does not need an API key; the Blazor circuit carries only control state and live events.
 
-### 5.2 REST-Endpunkte
+### 5.2 REST Endpoints
 
-Alle Job-Routen mit dem Präfix `/api/jobs/{id}` beziehen sich auf einen Auftrag.
+All job routes prefixed with `/api/jobs/{id}` operate on a single job.
 
-| Methode | Route | Funktion |
+| Method | Route | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/system/blender-profiles` | Profile mit tatsächlicher Version, Verfügbarkeit und erkannten Backends. |
-| `POST` | `/api/jobs` | Auftrag mit Name, Priorität, Profil, Frame-Bereich und Render-Einstellungen als `Draft` anlegen. |
-| `PUT` | `/api/jobs/{id}/scene` | `.blend` oder `.zip` streamen. Kandidaten für die Hauptszene zurückgeben. Optional `?entryBlend=subdir/main.blend` prüfen und vormerken. |
-| `POST` | `/api/jobs/{id}/enqueue` | Optional `entryBlend` im JSON-Body auswählen, `Validating` starten und `202 Accepted` zurückgeben. Nach erfolgreichem Prüflauf werden die Tasks erzeugt (`Queued`). |
-| `GET` | `/api/jobs` | Paginierte Liste mit Status-, Such- und Prioritätsfiltern. |
-| `GET` | `/api/jobs/{id}` | Status, Tasks, effektive Einstellungen, Versuche, Fortschritt, ETA und Fehler. |
-| `GET` | `/api/jobs/{id}/events` | SSE mit Sample-, Frame-, Status-, Artefakt- und Logereignissen. |
-| `GET` | `/api/jobs/{id}/logs` | Blender-Logs nach Task und Versuch abrufen. |
-| `POST` | `/api/jobs/{id}/cancel` | Wartenden oder laufenden Job abbrechen. |
-| `POST` | `/api/jobs/{id}/retry` | Beim Status `Failed` alle fehlgeschlagenen Tasks oder die im Body angegebenen `taskIds` erneut einreihen. |
-| `DELETE` | `/api/jobs/{id}` | Entwurf oder beendeten Job einschließlich Dateien löschen. |
-| `GET` | `/api/jobs/{id}/artifacts` | Veröffentlichte Originale mit Frame-Nummer, Format, Größe, SHA-256 und Vorschau-Status auflisten. |
-| `GET` | `/api/jobs/{id}/artifacts/{artifactId}` | Original herunterladen oder PNG im Browser anzeigen. |
-| `GET` | `/api/jobs/{id}/artifacts/{artifactId}/preview` | Verkleinerte PNG-Vorschau eines PNG- oder EXR-Frames abrufen. |
-| `GET` | `/api/jobs/{id}/artifacts/download` | Alle beim Start des Downloads veröffentlichten Originale als ZIP streamen. |
-| `GET` | `/health/live`, `/health/ready` | Erreichbarkeit bzw. Betriebsbereitschaft prüfen. Öffentlich nur den Status ausgeben. Details zu Datenbank, Speicher und Profilen bleiben geschützt. |
+| `GET` | `/api/system/blender-profiles` | List profiles with detected version, availability, and supported Cycles backends. |
+| `POST` | `/api/jobs` | Create a job as `Draft` with name, priority, profile, frame range, and render settings. |
+| `PUT` | `/api/jobs/{id}/scene` | Stream `.blend` or `.zip` scene upload. Returns detected scene candidates. Optionally validates and pre-selects `?entryBlend=subdir/main.blend`. |
+| `POST` | `/api/jobs/{id}/enqueue` | Optionally choose `entryBlend` in the JSON body, start `Validating`, and return `202 Accepted`. Generates tasks (`Queued`) on successful validation. |
+| `GET` | `/api/jobs` | Paginated job list with status, search, and priority filters. |
+| `GET` | `/api/jobs/{id}` | Job summary, tasks, effective settings, attempts, progress, ETA, and errors. |
+| `GET` | `/api/jobs/{id}/events` | SSE stream delivering sample, frame, status, artifact, and log events. |
+| `GET` | `/api/jobs/{id}/logs` | Retrieve Blender logs per task and attempt. |
+| `POST` | `/api/jobs/{id}/cancel` | Cancel a validating, queued, or running job. |
+| `POST` | `/api/jobs/{id}/retry` | When `Failed`, re-queue all failed tasks or specific `taskIds` given in the request body. |
+| `DELETE` | `/api/jobs/{id}` | Delete a draft or finished job along with its stored files. |
+| `GET` | `/api/jobs/{id}/artifacts` | List published originals with frame number, format, size, SHA-256, integrity status, and preview status. |
+| `GET` | `/api/jobs/{id}/artifacts/{artifactId}` | Download original frame or view PNG in the browser. |
+| `GET` | `/api/jobs/{id}/artifacts/{artifactId}/preview` | Retrieve resized PNG preview for a PNG or EXR frame. |
+| `GET` | `/api/jobs/{id}/artifacts/download` | Stream all valid published originals at download start as a ZIP archive. |
+| `GET` | `/health/live`, `/health/ready` | Liveness and readiness probes. Publicly return status only; detailed database, storage, and profile diagnostics stay protected. |
 
-Ungültige Zustandswechsel liefern `409`, zu große Uploads `413` und fachlich ungültige Szenen oder Einstellungen `422` mit `ProblemDetails`. Nach Verbindungsabbruch lesen Clients den aktuellen Jobstand erneut. Live-Ereignisse sind optional für die Anzeige. Maßgeblich für den Status bleibt die Datenbank.
-
----
-
-## 6. Blazor Web-Dashboard
-
-1. **Login.** Passwort-Anmeldung und Abmeldung für das Team.
-2. **Queue.** Laufende Jobs mit Frame, Samples, ETA und Abbruchaktion. Wartende Jobs in tatsächlicher Ausführungsreihenfolge und getrennte Historie beendeter Jobs.
-3. **Auftrag erstellen.** Drag-and-drop-Upload mit Fortschritt und Auswahl der Hauptszene bei mehreren Kandidaten. Name, Priorität, Blender-Profil, Einzelbild oder Animation, Schrittweite, Chunkgröße, Gerät, Samples, Auflösung, Denoising, Format und Farbtiefe konfigurieren.
-4. **Jobdetails.** Statusverlauf aus den gespeicherten Zustandswechseln, Task-Versuche, tatsächliche Blender-Version, verwendetes Gerät und Gründe für einen CPU-Fallback anzeigen. Filterbare Live-Logs, Retry einzelner fehlgeschlagener Tasks, Galerie mit PNG-Vorschauen für beide Formate und Einzel- oder ZIP-Download anbieten. Teilergebnisse als solche kennzeichnen.
-5. **System.** Pfad, Version und Testergebnis jedes Profils, erkannte Geräte, freier und reservierter Speicher sowie manuelle Bereinigung mit Anzeige der betroffenen Jobs.
+Invalid state transitions return `409 Conflict`, oversized uploads return `413 Payload Too Large`, and domain validation errors return `422 Unprocessable Entity` using `ProblemDetails`. After a connection drop, clients re-read the authoritative job state from the REST API; live SSE events are purely advisory while SQLite remains the source of truth.
 
 ---
 
-## 7. Blender-Integration und Dateiverarbeitung
+## 6. Blazor Web Dashboard
 
-### 7.1 Profile und Betriebsgrenzen
+1. **Login.** Team password login and logout.
+2. **Queue.** Active jobs showing current frame, samples, ETA, and cancel action; queued jobs in exact execution order; separate history with start time, end time, duration, search, and status filter.
+3. **Create Job.** Drag-and-drop streaming upload with progress bar and entry-scene selection when multiple `.blend` candidates exist. Configure name, priority, Blender profile, still or animation range, frame step, chunk size, compute device, samples, resolution, denoising, output format, and color depth.
+4. **Job Details.** Status event timeline, start/end timestamps and duration (per job and per task), task attempts, detected Blender version, resolved compute backend and CPU fallback reason, filterable live logs, per-task manual retry, preview gallery for PNG and EXR, single/ZIP downloads, and clear partial-result indicators.
+5. **System.** Profile paths, detected versions and probe results, detected Cycles devices, free/reserved disk capacity, and manual retention cleanup showing eligible jobs.
 
-Beispiel für `appsettings.json`. Pfade, Zeitlimits und Quoten sind an die Installation und die erwarteten Szenen anzupassen.
+---
+
+## 7. Blender Integration and File Processing
+
+### 7.1 Profiles and Operational Limits
+
+Example `appsettings.json` (adjust paths, timeouts, and quotas for your host and expected workloads):
 
 ```json
 {
@@ -268,14 +268,14 @@ Beispiel für `appsettings.json`. Pfade, Zeitlimits und Quoten sind an die Insta
 }
 ```
 
-Der Profilresolver prüft den konfigurierten Pfad, `blender --version` und die verfügbaren Cycles-Geräte unter dem tatsächlichen Ausführungskonto. Nur geprüfte Profile anbieten. Fehlende optionale Installationen blockieren die übrigen Profile nicht. Beim Einreihen die konkrete Version und die wirksamen Einstellungen speichern. Hat sich die Version beim Start eines Versuchs geändert, den Task mit Diagnose stoppen, um gemischte Sequenzen zu vermeiden.
+The profile resolver probes the configured executable path, `blender --version`, and available Cycles devices under the actual execution account. Only verified profiles are offered. Missing optional installations do not block other profiles. The concrete Blender version and effective settings are persisted at enqueue/validation time. If the installed version changes before an attempt starts (violating the job's version policy), the task stops with diagnostics to prevent mixed-version sequences.
 
-### 7.2 Prozessstart und Isolation
+### 7.2 Process Launch and Isolation
 
-- **Windows-Dienst (Produktion):** Der Dienst läuft unter einem dedizierten, eingeschränkten Dienstkonto mit minimalen Rechten. NTFS-ACLs schützen Datenbank, Zugangsdaten, andere Jobs und veröffentlichte Originale vor Schreibzugriffen und trennen das Arbeits- und Temp-Verzeichnis des Versuchs klar vom Rest des Speichers. Wo die Umgebung und GPU-Treiber es zulassen (inkl. Zugriff auf GPU-/Shader-Cache unter dem Zielkonto), kann Blender zusätzlich unter einem separaten eingeschränkten Ausführungskonto gestartet werden.
-- **Konsolenbetrieb (Lokal/Entwicklung):** Läuft unter dem aktuellen Benutzerkonto ohne zusätzliche Elevation, nutzt jedoch dieselbe Verzeichnisisolation pro Versuch, ein Windows Job Object und bereinigte Umgebungsvariablen (keine geheimen Variablen an Blender vererben).
+- **Windows Service (Production):** Runs under a dedicated restricted service account with minimal privileges. NTFS ACLs protect the database, credentials, other jobs, and published originals from unauthorized writes, cleanly separating each attempt's working and temporary directory. Where GPU drivers permit (including shader cache access), Blender can additionally run under a separate dedicated execution account.
+- **Console Mode (Local/Development):** Runs under the current user without elevation while still enforcing per-attempt directory isolation, a Windows Job Object, restricted process tokens, and sanitized environment variables (no secret variables inherited by Blender).
 
-Der Runner startet die konfigurierte ausführbare Datei ohne Shell über `ProcessStartInfo.ArgumentList`. Optionen zum Laden der Szene stehen vor dem Dateinamen. Das serverseitige Override-Skript konfiguriert Ausgabepfad, Dateiendung, Zielformat und Farbtiefe konsistent an einer Stelle, damit nachgelagerte CLI-Flags wie `--render-format` keine Skript-Einstellungen (insbesondere `color_depth`) überschreiben. Der Render-Befehl `--render-frame` folgt nach `--python`; die validierten Einstellungen werden als schreibgeschützte JSON-Datei nach `--` übergeben. Beispiel für das erste Arbeitspaket aus Abschnitt 4.2:
+The runner launches the configured executable directly without a shell via `ProcessStartInfo.ArgumentList`. Scene-loading flags precede the `.blend` path. The server-owned override script configures output path, file extension, target format, and color depth consistently in one place so trailing CLI flags like `--render-format` cannot clobber script settings (notably `color_depth`). `--render-frame` follows `--python`; validated settings are passed via a JSON file after `--`. Example for the first chunk from Section 4.2:
 
 ```powershell
 & $blenderExe --background --factory-startup --disable-autoexec `
@@ -285,74 +285,74 @@ Der Runner startet die konfigurierte ausführbare Datei ohne Shell über `Proces
     -- --config "$attemptDir\override_config.json"
 ```
 
-`$scenePath` verweist auf die ausgewählte Hauptszene in ihrer ursprünglichen Ordnerstruktur. Der Runner verwendet ein festes, versioniertes Override-Skript aus der Installation und übergibt validierte Einstellungen als Daten. Das Skript kann durch einen Upload nicht ersetzt werden. Die automatische Ausführung eingebetteter Skripte bleibt abgeschaltet.
+`$scenePath` points to the selected main scene inside its original folder hierarchy. The runner uses a fixed, versioned override script shipped with the server and passes validated settings strictly as data; uploads cannot replace the script. Automatic execution of embedded Python scripts remains disabled (`--disable-autoexec`).
 
-Zusätzliche Dateiausgaben aus dem Compositor haben eigene Pfade. Das Skript unterstützt sowohl die Blender-4.x-API (`scene.use_nodes` / `scene.node_tree`) als auch die Blender-5.x-API (`scene.compositing_node_group`), deaktiviert rekursiv alle File-Output-Nodes einschließlich solcher in Knotengruppen oder bricht bei nicht unterstützten Konstellationen vor dem Rendern mit einer Diagnose ab. Nur die geplanten Hauptbilder werden veröffentlicht.
+Compositor File Output nodes define their own output paths. The override script supports both the Blender 4.x API (`scene.use_nodes` / `scene.node_tree`) and the Blender 5.x API (`scene.compositing_node_group`), recursively disabling all File Output nodes (including inside node groups) or aborting with diagnostics on unsupported setups. Only the planned main render outputs are published.
 
-### 7.3 Cycles und Gerätewahl
+### 7.3 Cycles and Device Selection
 
-Dashboard, REST-Vertrag, Datenbank und Override-Skript verwenden dieselben Werte für `ComputeDevice`.
+Dashboard, REST contracts, database, and override script share identical `ComputeDevice` values:
 
-| Vorgabe | Verhalten |
+| Setting | Behavior |
 | :--- | :--- |
-| `Auto` | Erstes nutzbares Backend in der Reihenfolge `OPTIX`, `CUDA`, `HIP`, `ONEAPI` wählen. Ist keines verfügbar, mit protokolliertem Grund auf `CPU` wechseln. |
-| `GPU` | Gleiche Suche, bei fehlender GPU mit Diagnose abbrechen. |
-| `OPTIX`, `CUDA`, `HIP`, `ONEAPI` | Nur passende Geräte des angeforderten Backends zulassen. Bei Nichtverfügbarkeit den Auftrag ablehnen oder den Versuch fehlschlagen lassen. |
-| `CPU` | Cycles explizit auf CPU setzen. |
+| `Auto` | Select the first usable backend in priority order: `OPTIX`, `CUDA`, `HIP`, `ONEAPI`. If none is available, fall back to `CPU` with a recorded reason. |
+| `GPU` | Same search order; fail with diagnostics if no GPU backend is available. |
+| `OPTIX`, `CUDA`, `HIP`, `ONEAPI` | Allow only devices of the requested backend. Reject the job or fail the attempt if unavailable. |
+| `CPU` | Explicitly configure Cycles for CPU rendering. |
 
-Das Skript setzt `scene.render.engine = 'CYCLES'`, aktiviert für den GPU-Betrieb nur Geräte des gewählten Backends und prüft das Ergebnis. Das Backend beim Einreihen ermitteln und für den Job festhalten. Bei späteren Versuchen keine stillen Gerätewechsel zulassen. Laufzeitfehler wie unzureichender GPU-Speicher werden als Fehler gemeldet.
+The script sets `scene.render.engine = 'CYCLES'`, enables only devices of the selected backend for GPU rendering, and verifies the result. The resolved backend is determined during validation and pinned to the job so subsequent attempts never silently switch devices. Runtime errors such as out-of-VRAM fail the attempt explicitly.
 
-Samples, Denoising, Auflösung und Auflösungsskalierung werden nur bei Vorgabe überschrieben. Das Skript setzt Ausgabepfad (`frame_####`), `use_file_extension = True`, zuerst das Zielformat, dann die zulässige Farbtiefe (`PNG` mit 8 oder 16 Bit, `OPEN_EXR` mit 16 oder 32 Bit) und protokolliert die tatsächlich angewendeten Werte. Beim Einreihen (`Validating`) öffnet ein separater asynchroner Prüflauf die Szene mit denselben Schutzmaßnahmen und eigenem Zeitlimit (`ValidationTimeoutMinutes`). Er ermittelt die Szeneneinstellungen und prüft externe Ressourcen. Fehlen notwendige Texturen, Bibliotheken oder Caches, geht der Job mit einer Liste der fehlenden relativen Pfade zurück in den Entwurf (`Draft`).
+Samples, denoising, resolution, and resolution percentage are overridden only when specified. The script sets the output path (`frame_####`), `use_file_extension = True`, the target format first, then the valid color depth (`PNG` 8/16-bit, `OPEN_EXR` 16/32-bit), and logs the actually applied values. During `Validating`, a dedicated asynchronous probe opens the scene under the same safeguards and `ValidationTimeoutMinutes` limit to inspect effective settings and verify external assets. If required textures, libraries, or caches are missing, the job returns to `Draft` listing the missing relative paths.
 
-### 7.4 Fortschritt, Zeitlimits und Abbruch
+### 7.4 Progress, Timeouts, and Cancellation
 
-`stdout` und `stderr` parallel lesen, pro Versuch protokollieren und Live-Aktualisierungen begrenzen. Der Parser dient der Anzeige. Der Erfolg eines Tasks wird unabhängig vom Wortlaut der Logzeilen geprüft.
+`stdout` and `stderr` are read concurrently, written to per-attempt logs, and rate-limited for live UI updates. Log parsing drives UI progress only; task success is verified independently of log phrasing.
 
-| Muster | Auswertung |
+| Pattern | Interpretation |
 | :--- | :--- |
-| `Fra:\s*(?<frame>\d+).*Sample\s+(?<cur>\d+)/(?<total>\d+)` | Frame und Sample-Stand, auch für `Fra: 1` mit Leerzeichen. Nur angeforderte Frames und positive Gesamtzahlen berücksichtigen. |
-| `Saved:\s+'(?<path>.+)'` | Hinweis für die Prüfung des erwarteten Frame-Pfads. Keine beliebigen Pfade aus Logs öffnen. |
-| `Time:\s+(?<time>[\d:.]+)` | Messwert für Frame-Dauer und ETA. |
+| `Fra:\s*(?<frame>\d+).*Sample\s+(?<cur>\d+)/(?<total>\d+)` | Frame and sample progress (including spaced `Fra: 1`). Only requested frames and positive totals are accepted. |
+| `Saved:\s+'(?<path>.+)'` | Trigger to inspect the expected frame output path. Never open arbitrary paths taken from logs. |
+| `Time:\s+(?<time>[\d:.]+)` | Frame duration measurement used for ETA calculation. |
 
-Fehlen Sample-Zeilen, zeigt die UI den letzten gesicherten Frame-Stand. Bei Prozessende prüft der Worker alle vorgesehenen Dateien erneut. Ein Exit-Code von 0 allein reicht für den Abschluss nicht aus.
+If sample lines are absent, the UI shows the last verified frame count. On process exit, the worker re-checks all expected output files; an exit code of `0` alone is never sufficient.
 
-- **Gesamtlaufzeit.** `TaskTimeoutMinutes` begrenzt die Dauer eines Versuchs einschließlich Szenenaufbau.
-- **Stillstand.** `StallTimeoutMinutes` überwacht verwertbare Fortschrittssignale, etwa Phasenwechsel, neue Samples oder fertige Frames. Wiederholte identische Logzeilen setzen den Timer nicht zurück. Für lange Initialisierung oder einzelne sehr teure Samples ist der Grenzwert anpassbar und mit `0` abschaltbar.
-- **Prozessende.** Den Prozess vor Beginn der Renderarbeit einem Windows Job Object mit `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` zuordnen. Bei Abbruch oder Timeout den Prozessbaum beenden, auf das Ende warten und Logstreams leeren. Der Server hält das einzige Handle auf das Job Object, damit auch ein Host-Absturz die zugehörigen Prozesse beendet. Ein Nutzerabbruch löst kein Retry aus.
+- **Total runtime:** `TaskTimeoutMinutes` bounds the total attempt duration including scene loading.
+- **Stall detection:** `StallTimeoutMinutes` watches meaningful progress signals (phase changes, new samples, completed frames). Repeated identical log lines do not reset the timer. Configurable and disableable with `0` for scenes with long initialization or very expensive single samples.
+- **Process termination:** Before rendering starts on Windows, the process is assigned to a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. On cancellation or timeout, the entire process tree is terminated, waited on, and log streams are flushed. The server holds the sole handle to the Job Object so even a hard host crash cleans up child processes. User cancellation never triggers a retry.
 
-### 7.5 Upload, ZIP und Speicherplatz
+### 7.5 Upload, ZIP Safety, and Disk Quotas
 
-1. **Upload vorbereiten.** In ein neues, serverseitig benanntes temporäres Verzeichnis streamen. HTTP-Limit und tatsächlich empfangene Bytes prüfen. Vorherigen Upload erst nach erfolgreicher Prüfung ersetzen. Abgebrochene Übertragungen aufräumen.
-2. **Dateityp prüfen.** Bei `.blend` den Blender-Header prüfen. Bei Gzip oder Zstd den inneren Header unter einem Dekompressionslimit prüfen. Das Dateiformat allein belegt weder eine gültige Szene noch deren Vertrauenswürdigkeit.
-3. **Pfade begrenzen.** Absolute Pfade, Laufwerks- und UNC-Pfade, `..`-Segmente, alternative Datenströme, reservierte Windows-Namen, Links und Reparse Points ablehnen. Zielpfad und Entpackwurzel mit `Path.GetFullPath` normalisieren. Die normalisierte Wurzel um einen abschließenden Verzeichnistrenner ergänzen. Einen Eintrag unter Windows nur akzeptieren, wenn `targetPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase)` gilt. Doppelte Zielnamen und Kollisionen durch Groß-/Kleinschreibung ablehnen. Einträge ausschließlich als neue reguläre Dateien oder Verzeichnisse anlegen.
-4. **Archiv begrenzen.** Eintragszahl und tatsächlich geschriebene entpackte Bytes während des Kopierens zählen. Bei Überschreitung abbrechen und temporäre Daten verwerfen. Relative Asset-Pfade wie `//textures/...` innerhalb des Pakets erhalten. Keine verschachtelten Archive automatisch entpacken.
-5. **Hauptszene wählen.** Einen einzelnen Kandidaten automatisch wählen. Bei mehreren Kandidaten muss `entryBlend` genau einem geprüften relativen Pfad aus der Kandidatenliste entsprechen. Bei fehlender oder ungültiger Auswahl bleibt der Job im Entwurf. Externe Ressourcen müssen innerhalb der bereitgestellten Szene liegen.
-6. **Speicher überwachen.** Upload, entpackte Daten, Arbeitsdateien, Ergebnisse, Vorschauen und Logs zählen zur Jobquote. Vor Upload, Entpacken und Task-Start Platz unter Berücksichtigung paralleler Reservierungen prüfen. Während des Renderns die Belegung überwachen. Wenn die Reserve gefährdet ist, keine weiteren Tasks starten und betroffene Schreibvorgänge kontrolliert stoppen. Ein Fehler benennt die verletzte Grenze.
+1. **Staging uploads.** Stream uploads into a fresh server-named temporary directory. Enforce both declared HTTP length and actual received bytes. Replace a previous upload only after full validation and DB commit. Clean up aborted transfers.
+2. **File-type validation.** Verify the `.blend` header (including inner headers for Gzip- or Zstd-compressed `.blend` files under a decompression limit). File format validation confirms structure only, not scene trustworthiness.
+3. **Path confinement.** Reject absolute paths, drive letters, UNC paths, `..` traversal segments, alternate data streams (`:`), reserved Windows device names, symlinks, and reparse points. Normalize both destination and root with `Path.GetFullPath`, append a trailing directory separator to the root, and verify `targetPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase)`. Reject duplicate names and case collisions. Create entries strictly as new regular files or directories.
+4. **Archive limits.** Count archive entries and actual written uncompressed bytes continuously while extracting. Abort and discard temporary files immediately upon exceeding limits. Preserve relative asset paths (e.g., `//textures/...`). Do not auto-extract nested archives.
+5. **Entry-scene selection.** Auto-select when only one `.blend` candidate exists. With multiple candidates, `entryBlend` must exactly match a validated relative path from the candidate list; otherwise the job remains in `Draft`. External resources must reside inside the uploaded scene package.
+6. **Disk monitoring.** Uploads, packages, extracted working trees, outputs, previews, and logs count toward the job quota. Check free space with concurrent reservations before uploads, extraction, and task execution. Monitor consumption during writes and abort cleanly with the violated limit named in the error message.
 
-### 7.6 Ergebnisse und Vorschaubilder
+### 7.6 Outputs and Preview Images
 
-Der Worker ermittelt die erwarteten Pfade aus Frame-Liste und Format. Vor der Veröffentlichung prüft er, ob die Datei vollständig geschrieben, regulär, lesbar und im erwarteten Format und in der richtigen Auflösung ist. Er ermittelt Größe und SHA-256. Jeder Versuch schreibt in ein eigenes Verzeichnis. Geprüfte Originale werden auf demselben Volume atomar an ihren endgültigen Ort verschoben und in SQLite registriert. Die Recovery behandelt einen Absturz zwischen diesen Schritten.
+The worker derives expected output paths from the frame list and format. Before publishing, it verifies that the file is complete, regular, readable, valid for the target format, and matches the expected resolution, then computes size and SHA-256. Each attempt writes into its own isolated directory. Verified originals are moved atomically on the same volume to immutable paths and registered in SQLite. Startup recovery reconciles crashes between disk moves and DB commits.
 
-Für die Galerie entstehen verkleinerte PNGs in einem separaten Verzeichnis. Um Blenders Farbmanagement (z. B. AgX / Filmic) ohne zusätzliche native OpenEXR-/OCIO-Bibliothek farbtreu abzubilden, erzeugt das serverseitige Blender-Override-Skript die verkleinerte PNG-Vorschau für `OPEN_EXR`-Frames (und optional einheitlich auch für `PNG`) direkt über Blenders eigenes View-Transform-Handling (z. B. im `render_write`-Handler bzw. leichten Post-Schritt in das Versuchs-Vorschauverzeichnis). Fehler bei der Vorschau werden getrennt gemeldet und verhindern keinen Download des Originals. ZIP-Downloads enthalten nur registrierte Originale in Frame-Reihenfolge. Während aktiver Downloads ist die Löschung der zugehörigen Dateien gesperrt.
+Resized PNG previews are generated in a separate directory. To preserve Blender color management (e.g., AgX / Filmic) without adding native OpenEXR/OCIO libraries, the server-side Blender override script generates resized PNG previews for `OPEN_EXR` (and optionally `PNG`) directly through Blender's own view-transform pipeline. Preview failures are recorded separately and never block original downloads. ZIP downloads include only valid registered originals in frame order. Deletion is locked while downloads are active.
 
-Weitere technische Hinweise geben die Dokumentationen zur [Blender-Argumentreihenfolge](https://docs.blender.org/manual/en/5.0/advanced/command_line/arguments.html), zu [Compositor-Ausgabepfaden](https://docs.blender.org/manual/en/4.5/compositing/types/output/file_output.html), zur [ZIP-Pfadprüfung in .NET](https://learn.microsoft.com/en-us/dotnet/api/system.io.compression.ziparchiveentry.fullname?view=net-10.0) und zu [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
+Further technical references: [Blender CLI Argument Order](https://docs.blender.org/manual/en/5.0/advanced/command_line/arguments.html), [Compositor File Output](https://docs.blender.org/manual/en/4.5/compositing/types/output/file_output.html), [.NET ZipArchiveEntry Path Validation](https://learn.microsoft.com/en-us/dotnet/api/system.io.compression.ziparchiveentry.fullname?view=net-10.0), and [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
 
 ---
 
-## 8. Persistenz und Wiederanlauf
+## 8. Persistence and Crash Recovery
 
-SQLite mit EF Core 10 speichert den Zustand. Die Verbindung aktiviert beim Start `PRAGMA journal_mode=WAL;`, `PRAGMA busy_timeout=5000;` und `PRAGMA foreign_keys=ON;`, damit Web-Host, Worker und Bereinigung konkurrierend ohne unnötige Lock-Fehler arbeiten. Große Dateien liegen im lokalen Job-Speicher. Das Diagramm zeigt die wesentlichen Felder. Zeiten werden in UTC gespeichert. Pfade innerhalb des Speichers sind relativ.
+SQLite with EF Core 10 stores all job state. Connections initialize `PRAGMA journal_mode=WAL;`, `PRAGMA busy_timeout=5000;`, and `PRAGMA foreign_keys=ON;` so the web host, workers, and cleanup services operate concurrently without spurious lock errors. Binary files reside in local job storage. All timestamps are stored in UTC; storage paths are relative to the job root.
 
 > [!NOTE]
-> Die zirkuläre Referenz zwischen `RENDER_TASK.ActiveAttemptId` und `RENDER_ATTEMPT.TaskId` wird über `ActiveAttemptId` als nullable Referenz mit `ON DELETE SET NULL` (oder explizitem Zurücksetzen vor dem Löschen) aufgelöst, damit das Löschen eines Jobs nicht an SQLite-Fremdschlüsselprüfungen scheitert.
+> The circular reference between `RENDER_TASK.ActiveAttemptId` and `RENDER_ATTEMPT.TaskId` is modeled as a nullable foreign key with `ON DELETE SET NULL` (plus explicit clearing prior to deletion) so job deletion never fails SQLite foreign-key constraints.
 
 ```mermaid
 erDiagram
-    RENDER_JOB ||--o{ RENDER_TASK : umfasst
-    RENDER_JOB ||--o{ JOB_EVENT : protokolliert
-    RENDER_JOB ||--o{ JOB_ARTIFACT : erzeugt
-    RENDER_TASK ||--o{ RENDER_ATTEMPT : hat
-    RENDER_ATTEMPT ||--o{ JOB_ARTIFACT : liefert
+    RENDER_JOB ||--o{ RENDER_TASK : contains
+    RENDER_JOB ||--o{ JOB_EVENT : logs
+    RENDER_JOB ||--o{ JOB_ARTIFACT : produces
+    RENDER_TASK ||--o{ RENDER_ATTEMPT : has
+    RENDER_ATTEMPT ||--o{ JOB_ARTIFACT : publishes
 
     RENDER_JOB {
         guid Id PK
@@ -434,38 +434,36 @@ erDiagram
     }
 ```
 
-### 8.1 Konsistenz und Wiederholungen
+### 8.1 Consistency and Retries
 
-- **Reservierung.** `UNIQUE(JobId, SequenceNumber)` schützt vor doppelten Tasks. Auswahl und bedingtes Update von `Queued` auf `Running`, Anlage des Versuchs und Setzen der `ActiveAttemptId` erfolgen in einer kurzen Transaktion. Nur der erfolgreiche Aufrufer startet Blender. Keine Transaktion während des Renderns offen halten.
-- **Veröffentlichung.** `UNIQUE(JobId, FrameNumber)` verhindert doppelte Originale. Veröffentlichung und Abschluss prüfen die aktive Versuchs-ID sowie den Abbruchstatus. Pfade je Versuch eindeutig vergeben. Bei konkurrierenden Meldungen nie ein bereits gültiges Original überschreiben. Statuswechsel und `JOB_EVENT` gemeinsam speichern. Sample-Zeilen gehören ins Log.
-- **Abschluss.** Der reguläre Erfolg erfordert Exit-Code 0 und die vollständige Frame-Liste. Bei einem Fehler bleiben gültige Frames bestehen. Ein neuer Versuch berechnet die Differenz zwischen der Task-Liste und den vorhandenen validierten Frames. Ist diese leer, kann die erneute Prüfung den Task ohne erneutes Rendern abschließen. Den ursprünglichen Fehler im Versuchsverlauf bewahren.
-- **Retry.** Nur vorübergehende Fehler wie Prozessabsturz oder Timeout automatisch wiederholen. `MaxRetries` zählt zusätzliche Versuche je Task nach dem Erstversuch. Bei ausgeschöpftem Budget den Task auf `Failed` setzen. Fehlerhafte Eingaben, fehlende erzwungene Geräte oder Profilwechsel erfordern eine Korrektur. Ein manuelles Retry setzt das automatische Budget der ausgewählten Tasks zurück und bewahrt die Historie.
+- **Claiming.** `UNIQUE(JobId, SequenceNumber)` prevents duplicate tasks. Selecting a task, conditionally transitioning `Queued` to `Running`, creating the attempt, and setting `ActiveAttemptId` happen inside one short transaction. Only the winning caller launches Blender. No transaction stays open during rendering.
+- **Publishing.** `UNIQUE(JobId, FrameNumber)` prevents duplicate originals. Publishing and completion verify both the active attempt ID and cancellation state. Paths are unique per attempt and upload; concurrent reports never overwrite an already valid original. Status transitions and `JOB_EVENT` records commit together. Sample lines stay in logs.
+- **Completion.** Regular success requires exit code `0` and the complete frame list. On failure, valid frames remain preserved. A subsequent attempt computes the difference between the task's expected frames and already valid artifacts; if empty, the task completes without re-rendering. Historical errors remain recorded in attempt history.
+- **Retries.** Only transient failures (process crash, timeout, host shutdown) retry automatically. `MaxRetries` counts extra attempts after the initial run. Once exhausted, the task transitions to `Failed`. Invalid inputs, missing mandatory hardware, or version mismatches require user intervention. Manual retry resets retry budgets for selected tasks while keeping full history.
 
-### 8.2 Server-Neustart und Bereinigung
+### 8.2 Server Startup Recovery and Retention Cleanup
 
-Vor der ersten Reservierung führt der Server die folgenden Schritte aus.
+Before accepting new work on startup, the server executes:
 
-1. Abgebrochene Uploads und Validierungen auf `Draft` zurücksetzen. Nur vollständig übernommene Uploads behalten. Offene Abbrüche abschließen und betroffene Tasks auf `Cancelled` setzen.
-2. Verwaiste Versuche als unterbrochen markieren. Bei betroffenen Jobs Datenbank und Speicher abgleichen. Bereits veröffentlichte Dateien anhand von Pfad, Format und Prüfsumme prüfen. Fehlende oder beschädigte Originale aus der verfügbaren Menge entfernen. Vollständig verschobene, noch nicht registrierte Dateien nur bei eindeutiger Zuordnung zum Versuch nach erneuter Prüfung übernehmen. Unfertige Arbeitsdateien verwerfen.
-3. Vollständige Tasks nach erfolgreichem Abgleich abschließen. Unvollständige Tasks im Rahmen des Retry-Budgets erneut einreihen, sonst als fehlgeschlagen markieren. Den Jobstatus neu berechnen. Abgebrochene Aufträge bleiben abgebrochen.
+1. Reset interrupted uploads to `Draft` (preserving committed revisions) and reconcile interrupted validations and open cancellations (`Cancelling` → `Cancelled`).
+2. Mark orphaned local attempts as `Interrupted`. Reconcile database artifacts against disk (path, image format integrity, SHA-256). Quarantine or mark locked corrupted artifacts as `QuarantinePending` so they can never be downloaded or treated as valid. Discard unfinished attempt/validation/staging directories.
+3. Re-evaluate all non-cancelled tasks across active jobs: complete tasks whose frames are all valid, requeue incomplete tasks within budget, or mark them `Failed`. Recalculate job status. Cancelled jobs stay cancelled.
 
-Die automatische Bereinigung erfasst `Completed`, `Failed` und `Cancelled` nach `RetentionDays` ab Abschluss. Manuelles Löschen ist zusätzlich für `Draft` möglich. Bei aktivem Download oder laufender Bearbeitung die Löschung zurückstellen. Bereinigung und Retry müssen sich gegenseitig ausschließen. Nach unterbrochener Löschung muss ein erneuter Durchlauf verbleibende Dateien sicher entfernen können.
+Automatic retention cleanup purges `Completed`, `Failed`, and `Cancelled` jobs older than `RetentionDays` since completion. Manual deletion also supports `Draft`. Deletion is deferred during active downloads or active processing and is mutually exclusive with retries. Interrupted deletions can be safely resumed on the next cleanup sweep.
 
 ---
 
-## 9. Umsetzungsplan und Abnahmekriterien
+## 9. Implementation Plan and Acceptance Criteria
 
-| Schritt | Ergebnis und Prüfung |
+| Step | Deliverable and Verification |
 | :--- | :--- |
-| 1. Solution | Sieben Projekte, `.slnx` und gemeinsame Build- und Paketdateien anlegen. `dotnet build` läuft erfolgreich. |
-| 2. Domain und Verträge | Statusmaschine, Frame-Planung, Validierung, DTOs und Schnittstellen implementieren. Grenzwerte, ungültige Übergänge und ungleich große Chunks mit Unit-Tests prüfen. |
-| 3. Blender-Runner | Eine kleine Testszene mit jeder vorgesehenen Blender-Version mit Cycles auf der CPU als PNG und EXR rendern. Frame-Auswahl, Format, Auflösung, Log-Parser, fehlende Assets und Gerätewahl prüfen. GPU-Tests bei geeigneter Hardware separat ausführen. |
-| 4. Persistente Queue | SQLite-Migrationen, atomare Reservierung und Wiederanlauf umsetzen. Zwei gleichzeitige Reservierungen, Abbruch während eines Tasks, Zeitlimits und Neustarts vor und nach der Artefaktregistrierung testen. |
-| 5. Speicher und Upload | Große Streams, mehrere Hauptszenen, unerlaubte Archivpfade, Größenlimits, freien Speicher, Vorschaubilder, ZIP-Download und konkurrierende Bereinigung prüfen. |
-| 6. Web-Host | HTTPS, API-Key, Cookie-Login, OpenAPI, SSE und Health Checks integrieren. Fehlende und falsche Zugangsdaten, Anmeldebegrenzung, Antiforgery und Wiederverbindung testen. |
-| 7. Dashboard | Upload bis Download für Einzelbild und Sequenz im Browser prüfen. Abbruch, Einzel-Retry, Teilergebnisse, EXR-Vorschau und Systemstatus einbeziehen. |
-| 8. Windows-Dienst und Systemtest | Unter dem vorgesehenen Dienstkonto Geräte, Dateirechte und Prozessende nach Host-Absturz prüfen. `dotnet build`, `dotnet test` und einen vollständigen Auftrag über das LAN durchführen. |
+| 1. Solution | Create projects, `.slnx`, `Directory.Build.props`, and `Directory.Packages.props`. `dotnet build` succeeds cleanly. |
+| 2. Domain & Contracts | State machine, frame planning, validation, DTOs, and interfaces. Verify boundary values, invalid transitions, and uneven chunks via unit tests. |
+| 3. Blender Runner | Render a test scene with Cycles on CPU as PNG and EXR. Verify frame selection, format, resolution rounding, log parser, missing assets, and device selection. |
+| 4. Persistent Queue | SQLite migrations, atomic claiming, and startup recovery. Test concurrent claims, mid-task cancellation, timeouts, and crashes before/after artifact registration. |
+| 5. Storage & Uploads | Large streams, multi-blend selection, malicious archive paths, size limits, free-space checks, previews, ZIP downloads, and concurrent cleanup. |
+| 6. Web Host | HTTPS, API key auth, cookie login, OpenAPI/Scalar, SSE, and health checks. Test missing/invalid credentials, login rate limiting, antiforgery, and reconnection. |
+| 7. Dashboard | End-to-end upload-to-download for stills and sequences, cancellation, per-task retry, partial results, EXR previews, and system status. |
+| 8. Windows Service & System Test | Verify device detection, NTFS ACLs, and Job Object process cleanup under a dedicated service account; run full `dotnet build`, `dotnet test`, and LAN end-to-end jobs. |
 
-**Durchgängiger Wiederanlauftest.** Für das Beispiel aus Abschnitt 4.2 den Server nach Registrierung der Frames 1 und 3 während Frame 5 beenden. Nach dem Neustart werden nur 5, 7 und 9 gerendert. Das ZIP enthält genau fünf Originale. Prüfsummen und Artefakt-IDs von 1 und 3 bleiben unverändert. Bei einem ausdrücklich abgebrochenen Job darf derselbe Neustart keinen Renderprozess auslösen.
-
-**Bisheriger Prüfumfang.** Im lokalen CLI-Test renderte Blender 5.3.1 die Frames 1 und 3 der Standardszene mit Cycles auf der CPU als PNG und OpenEXR. Das angepasste Muster erkannte alle sechs Sample-Zeilen des EXR-Laufs. Tests mit Blender 4.x, GPU, Windows-Dienst und der vollständigen Server-Pipeline stehen aus.
+**End-to-end restart test.** Using the example from Section 4.2, stop the server after frames 1 and 3 are registered while frame 5 is rendering. After restart, only frames 5, 7, and 9 are rendered; the ZIP contains exactly five originals; checksums and artifact IDs of frames 1 and 3 remain unchanged. Restarting during a cancelled job must never spawn a new render process.

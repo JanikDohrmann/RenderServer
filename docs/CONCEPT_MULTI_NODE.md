@@ -1,46 +1,46 @@
-# Konzept für den Multi-Node-Ausbau des Blender RenderServers (.NET 10)
+# Multi-Node Architecture Concept for the Blender RenderServer (.NET 10)
 
-Dieses Dokument baut direkt auf dem bestehenden Single-Node-Konzept ([CONCEPT.md](CONCEPT.md)) und der aktuellen Implementierung auf. Es spezifiziert verbindlich, wie der RenderServer ohne Bruch der bestehenden Datenintegritäts- und Konsistenzgarantien zu einer verteilten Render-Farm mit einem zentralen Controller und beliebig vielen Windows- oder Linux-Render-Nodes erweitert wird.
+This document builds directly on the single-node concept ([CONCEPT.md](CONCEPT.md)) and existing implementation. It specifies how the RenderServer scales into a distributed render farm consisting of one central controller and any number of Windows or Linux worker nodes without compromising any existing data-integrity or consistency guarantees.
 
 ---
 
-## 1. Ziele, Leitprinzipien und Grenzen
+## 1. Goals, Guiding Principles, and Boundaries
 
-| Bereich | Entscheidung |
+| Area | Decision |
 | :--- | :--- |
-| Topologie | **1 zentraler Controller** (`RenderServer.Web`) + **N Render-Nodes** (`RenderServer.NodeAgent`). Der Controller kann wahlweise mit lokalem In-Process-Worker (`Hybrid`) oder **vollständig ohne lokale Blender-Installation (`Controller-Only`)** betrieben werden. |
-| Kommunikation | **Pull-basiert über HTTPS** (Nodes melden sich beim Controller). Kein SMB-/UNC-Netzlaufwerk und kein direkter Datenbankzugriff von den Nodes erforderlich. |
-| Datenbank & Speicher | **SQLite (WAL)** und zentraler **Job-Storage** verbleiben exklusiv beim Controller. Erst oberhalb von ca. 20 gleichzeitigen Nodes oder bei Hochverfügbarkeit (mehrere Controller) wird ein Wechsel auf PostgreSQL + S3/Object-Storage nötig. |
-| Betriebssysteme | Controller läuft auf Windows (oder Linux); Render-Nodes können **gemischt auf Windows und Linux** betrieben werden (z. B. Windows-Workstations + Linux-GPU-Server). |
-| Integrität & Fencing | Alle bestehenden Garantien (PNG CRC-32, OpenEXR-Validierung, Auflösungsprüfung, SHA-256, `ArtifactIntegrityStatus`, Quarantäne) werden **zentral beim Controller** durchgesetzt — ergänzt um **Dateisystem- und Datenbank-Fencing** über unveränderliche Attempt-Pfade und `LeaseToken`. |
-| Konsistenzgarantie | Standardmäßig bleiben **exakte Blender-Version** und **`StrictSameBackend`** (wie in v1) aktiv. Abweichungen (Patch-Versionen, gemischte Backends) müssen pro Job explizit erlaubt werden. |
-| Abwärtskompatibilität | Bestehende Single-Node-Installationen werden über eine reguläre EF-Core-Migration inklusive **erzwungenem WAL-Backup** übernommen und laufen ohne Konfigurationsänderung weiter. |
+| Topology | **1 central Controller** (`RenderServer.Web`) + **N Render Nodes** (`RenderServer.NodeAgent`). The controller can run either with an optional local in-process worker (`Hybrid`) or **completely without a local Blender installation (`Controller-Only`)**. |
+| Communication | **Pull-based over HTTPS** (nodes connect out to the controller). No SMB/UNC network shares and no direct database access from worker nodes are required. |
+| Database & Storage | **SQLite (WAL)** and central **Job Storage** stay exclusively on the controller. Moving to PostgreSQL + S3/object storage is only needed beyond ~20 concurrent nodes or for multi-controller high availability. |
+| Operating Systems | The controller runs on Windows (or Linux); render nodes can be **mixed across Windows and Linux** (e.g., Windows GPU workstations + Linux GPU servers). |
+| Integrity & Fencing | All existing guarantees (PNG CRC-32, OpenEXR validation, resolution checks, SHA-256, `ArtifactIntegrityStatus`, quarantine) remain **enforced centrally on the controller**, strengthened with **filesystem and database fencing** via immutable per-attempt/per-upload paths and `LeaseToken`. |
+| Consistency Guarantee | By default, **exact Blender version** (`Exact`) and **`StrictSameBackend`** remain active (matching v1). Relaxations (patch-version differences, per-node backends) must be explicitly opted into per job. |
+| Backward Compatibility | Existing single-node installations upgrade via standard EF Core migrations with a **mandatory verified WAL backup** and continue working without configuration changes. |
 
-**Warum Pull über HTTPS statt SMB-Freigabe?**
-1. **Keine Plattform-Brüche:** Windows- und Linux-Nodes nutzen identische HTTP-Streams statt gemischter UNC-/CIFS-Mounts und abweichender Pfad-Mappings.
-2. **Keine Dateisperren über das Netzwerk:** Der Controller schreibt als einziger Prozess in den finalen Job-Storage; Atomarität, Quarantäne und Cleanup bleiben vollständig unter seiner Kontrolle.
-3. **Sichere Isolation:** Nodes benötigen keine SQLite-Dateifreigabe und sehen ausschließlich die Szenen der Tasks, auf die sie ein gültiges Lease besitzen.
+**Why pull over HTTPS instead of SMB shares?**
+1. **No cross-platform friction:** Windows and Linux nodes consume identical HTTP streams instead of mixed UNC/CIFS mounts and path mappings.
+2. **No network file locking issues:** The controller is the sole writer to final job storage, keeping atomicity, quarantine, and cleanup fully under its control.
+3. **Stronger isolation:** Nodes never require SQLite file access and can only download scenes for jobs on which they hold an active valid lease.
 
 ---
 
-## 2. Bestandsaufnahme & notwendige Entkopplung im Controller
+## 2. Decoupling the Controller for Controller-Only Operation
 
-Die bestehende Codebasis liefert bereits Task-Chunking (`RenderJob` → `RenderTask` → `RenderAttempt` → `JobArtifact`), klare Application-Schnittstellen (`IRenderTaskQueue`, `IRenderExecutor`, `IJobStorage`, `IRenderProgressReporter`) und den persistenten Integritätsstatus (`ArtifactIntegrityStatus`).
+The existing codebase already provides task chunking (`RenderJob` → `RenderTask` → `RenderAttempt` → `JobArtifact`), clean application abstractions (`IRenderTaskQueue`, `IRenderExecutor`, `IJobStorage`, `IRenderProgressReporter`), and persistent artifact integrity (`ArtifactIntegrityStatus`).
 
-Für echten **Controller-Only-Betrieb ohne lokale Blender-Installation** müssen vorab vier konkrete Kopplungen im Bestand sauber aufgelöst werden:
+True **Controller-Only operation without a local Blender installation** requires decoupling four components:
 
-| Bestehende Komponente | Aktuelle Kopplung | Erforderliche Entkopplung |
+| Existing Component | Prior Coupling | Required Decoupling |
 | :--- | :--- | :--- |
-| `DependencyInjection.cs` | `RenderServer:DisableBackgroundWorkers` schaltet pauschal *alle* Background-Services ab (auch Validierung und Speicherbereinigung). | Trennung in **Controller-Kerndienste** (`ControllerBootstrapService`, `LeaseExpirationWorker`, `JobValidationWorker`, `StorageCleanupWorker` – laufen immer auf dem Controller) und **lokale Ausführung** (`RenderServer:EnableLocalRenderWorker`, Standard `true`, für Controller-Only `false`). |
-| `RenderBackgroundWorkers.cs` | Datenbankmigration und Startup-Recovery hängen in `InProcessRenderWorker`. | Auslagerung in einen eigenen `ControllerBootstrapHostedService`, der unabhängig vom lokalen Render-Worker vor allen anderen Diensten startet. |
-| `JobService.cs` | Joberstellung prüft `IBlenderProfileResolver.GetProfileAsync(...)` ausschließlich gegen lokal installierte Blender-Profile. | Einführung eines **`IBlenderProfileCatalog`**, der lokale Profile (falls `EnableLocalRenderWorker = true`) **und** Profile aller registrierten Nodes (`Connectivity == Online && SchedulingMode == Enabled`) zusammenführt. |
-| `HealthEndpoints.cs` | `/health/ready` liefert `503 Service Unavailable`, sobald lokal kein Blender-Profil verfügbar ist. | `/health/ready` meldet `200 OK`, sobald Datenbank, Speicher **und mindestens eine ausführbare Profilquelle** (lokal **oder** ein aktiver Remote-Node) verfügbar sind — oder optional im Controller-Only-Modus `200 OK (Degraded)` mit expliziter Anzeige `availableRemoteNodes = 0`, konfigurierbar über `Health:RequireExecutionCapacityForReadiness`. |
+| `DependencyInjection.cs` | `RenderServer:DisableBackgroundWorkers` disabled *all* background workers including validation and retention cleanup. | Split into **controller core services** (`ControllerBootstrapHostedService`, `LeaseExpirationWorker`, `JobValidationWorker`, `RetentionCleanupWorker` — always active on the controller) and **local execution** (`RenderServer:EnableLocalRenderWorker`, default `true`; `false` for Controller-Only). |
+| `RenderBackgroundWorkers.cs` | Database migration and startup recovery lived inside `InProcessRenderWorker`. | Extract into a dedicated `ControllerBootstrapHostedService` running before all other hosted services regardless of whether a local worker is enabled. |
+| `JobService.cs` | Job creation validated profiles exclusively against locally installed Blender profiles via `IBlenderProfileResolver`. | Introduce **`IBlenderProfileCatalog`** merging local profiles (when `EnableLocalRenderWorker = true`) **and** profiles reported by registered nodes (`Connectivity == Online && SchedulingMode == Enabled`). |
+| `HealthEndpoints.cs` | `/health/ready` returned `503 Service Unavailable` whenever no local Blender profile existed. | `/health/ready` returns `200 OK` whenever database, storage, **and at least one executable profile source** (local **or** active remote node) are available — or optionally degrades gracefully via `MultiNode:RequireExecutionCapacityForReadiness`. |
 
 ---
 
-## 3. Erweiterte Solution- & Projektstruktur (`.slnx`)
+## 3. Extended Solution & Project Structure (`.slnx`)
 
-Damit der `RenderServer.NodeAgent` schlank bleibt und **weder EF Core noch SQLite** einbinden muss, werden die reinen Ausführungs-, Blender- und Paketierungsbausteine in ein gemeinsames Projekt `RenderServer.Execution` extrahiert:
+To keep `RenderServer.NodeAgent` lightweight with **zero EF Core or SQLite dependencies**, pure Blender execution, probing, and file-validation components are extracted into a shared `RenderServer.Execution` library:
 
 ```text
 RenderServer/
@@ -49,54 +49,54 @@ RenderServer/
 │   ├── CONCEPT.md
 │   └── CONCEPT_MULTI_NODE.md
 ├── src/
-│   ├── RenderServer.Contracts/        # Bestehende Client-DTOs + neue Node-API-DTOs (Capabilities, Lease, Heartbeat, Validation)
-│   ├── RenderServer.Domain/           # + RenderNode, RenderValidationAttempt, NodeConnectivity, NodeSchedulingMode, Policies
-│   ├── RenderServer.Application/      # + INodeRegistry, IBlenderProfileCatalog, ILeaseManager, Capability-Matcher
-│   ├── RenderServer.Execution/        # NEU (extrahiert): BlenderProcessRunner, ManagedBlenderProcess,
+│   ├── RenderServer.Contracts/        # Existing client DTOs + Node API DTOs (capabilities, lease, heartbeat, validation)
+│   ├── RenderServer.Domain/           # + RenderNode, RenderValidationAttempt, NodeConnectivity, NodeSchedulingMode, policies
+│   ├── RenderServer.Application/      # + INodeRegistryService, IBlenderProfileCatalog, INodeTaskCoordinator, BackendResolutionHelper
+│   ├── RenderServer.Execution/        # NEW (extracted): BlenderProcessRunner, ManagedBlenderProcess,
 │   │                                  #   BlenderProfileResolver, BlenderOutputParser, WindowsJobObject,
 │   │                                  #   SafeZipExtractor, BlendFileValidator, ImageHeaderInspector, render_override.py
-│   ├── RenderServer.Infrastructure/   # EF Core 10 (SQLite), LocalJobStorage (Fenced Immutable Paths), Queue,
-│   │                                  #   ControllerBootstrapHostedService, LeaseExpirationWorker (nutzt Execution)
-│   ├── RenderServer.Web/              # Controller: Dashboard (+ /nodes), Client-API, Node-API (/api/nodes/**)
-│   └── RenderServer.NodeAgent/        # NEU: Eigenständiger Worker-Host (Windows Service / Linux systemd, nutzt Execution)
+│   ├── RenderServer.Infrastructure/   # EF Core 10 (SQLite), LocalJobStorage (fenced immutable paths), Queue,
+│   │                                  #   ControllerBootstrapHostedService, LeaseExpirationWorker (uses Execution)
+│   ├── RenderServer.Web/              # Controller: Dashboard (+ /nodes), Client API, Node API (/api/nodes/**)
+│   └── RenderServer.NodeAgent/        # NEW: Standalone worker host (Windows Service / Linux systemd, uses Execution)
 └── tests/
-    ├── RenderServer.UnitTests/        # + Capability-Matcher, Lease-Regeln, Node-Zustandsautomat, Cache-Eviction
-    └── RenderServer.IntegrationTests/ # + Fenced Publishing, Lease-Ablauf, Controller-Neustart, Controller-Only, 2-Node-E2E
+    ├── RenderServer.UnitTests/        # + CapabilityMatcher, lease rules, timing validation, canonical cache, EF model drift
+    └── RenderServer.IntegrationTests/ # + Fenced publishing, lease expiry, controller restart, Controller-Only, 2-node E2E
 ```
 
 ---
 
-## 4. Systemarchitektur
+## 4. System Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Clients im LAN"]
+    subgraph Clients["LAN Clients"]
         Browser["Browser (Blazor Dashboard)"]
         ApiClient["REST / SSE Clients"]
     end
 
     subgraph Controller["Controller: RenderServer.Web (.NET 10)"]
         Auth["Auth: Cookie / X-Api-Key / X-Node-Token"]
-        Dashboard["Dashboard inkl. /nodes"]
-        ClientApi["Client-API (/api/**)"]
-        NodeApi["Node-API (/api/nodes/**)"]
-        Bootstrap["ControllerBootstrapHostedService\n(Migration + WAL-Backup + Recovery)"]
-        Queue["SqliteRenderTaskQueue & Capability-Matcher"]
-        Watchdog["LeaseExpirationWorker (alle 15 s)"]
+        Dashboard["Dashboard incl. /nodes"]
+        ClientApi["Client API (/api/**)"]
+        NodeApi["Node API (/api/nodes/**)"]
+        Bootstrap["ControllerBootstrapHostedService\n(Migration + WAL Backup + Recovery)"]
+        Queue["SqliteRenderTaskQueue & CapabilityMatcher"]
+        Watchdog["LeaseExpirationWorker (every 15 s)"]
         LocalWorker["Optional: InProcessRenderWorker"]
         DB[("SQLite WAL (EF Core 10)")]
-        Store[("Zentraler Job-Storage\n(Immutable Packages & Attempt-Artifacts)")]
+        Store[("Central Job Storage\n(Immutable Packages & Attempt Artifacts)")]
     end
 
-    subgraph Node1["Render-Node 1 (Windows / RTX GPU)"]
+    subgraph Node1["Render Node 1 (Windows / RTX GPU)"]
         Agent1["RenderServer.NodeAgent"]
-        Cache1[("Lokaler Szenen-Cache (SHA-256)")]
+        Cache1[("Local Scene Cache (SHA-256)")]
         Blender1["Blender 5.3.1 / 4.x (OptiX/CUDA)"]
     end
 
-    subgraph Node2["Render-Node 2 (Linux / GPU oder CPU)"]
+    subgraph Node2["Render Node 2 (Linux / GPU or CPU)"]
         Agent2["RenderServer.NodeAgent"]
-        Cache2[("Lokaler Szenen-Cache (SHA-256)")]
+        Cache2[("Local Scene Cache (SHA-256)")]
         Blender2["Blender 5.3.1 (HIP/CPU)"]
     end
 
@@ -111,7 +111,7 @@ flowchart LR
     Watchdog --> Queue
     LocalWorker <--> Queue
 
-    Agent1 <-->|"HTTPS + X-Node-Token\n(Register, Claim, Heartbeat, Scene-Pull, Frame-Push)"| Auth
+    Agent1 <-->|"HTTPS + X-Node-Token\n(Register, Claim, Heartbeat, Scene Pull, Frame Push)"| Auth
     Agent2 <-->|"HTTPS + X-Node-Token"| Auth
     Auth --> NodeApi
 
@@ -123,11 +123,11 @@ flowchart LR
 
 ---
 
-## 5. Datenmodell, Zustände und Migrationssicherheit
+## 5. Data Model, States, and Migration Safety
 
-### 5.1 Trennung von Erreichbarkeit und Administration (`RenderNode`)
+### 5.1 Separating Connectivity and Administration (`RenderNode`)
 
-Erreichbarkeit und administrativer Zustand sind **zwei unabhängige Enums**, damit ein Node gleichzeitig `Offline` und `Draining` (oder `Disabled`) sein kann und ein Neustart einen administrativen Zustand niemals überschreibt:
+Connectivity and administrative scheduling state are modeled as **two independent enums** so a node can simultaneously be `Offline` and `Draining` (or `Disabled`), and re-registration after a restart never resets an administrative decision:
 
 ```csharp
 public enum NodeConnectivity
@@ -144,349 +144,340 @@ public enum NodeSchedulingMode
 }
 ```
 
-| Feld (`RenderNode`) | Typ | Beschreibung |
+| Field (`RenderNode`) | Type | Description |
 | :--- | :--- | :--- |
-| `Id` | `Guid` | Eindeutige Node-ID. |
-| `Name` | `string` | Eindeutiger Anzeigename im Dashboard (z. B. `workstation-rtx4090`). |
-| `HostName` | `string` | Rechnername laut OS. |
-| `OperatingSystem` | `string` | z. B. `Windows 11 24H2` oder `Ubuntu 24.04`. |
-| `AgentVersion` | `string` | Version des `RenderServer.NodeAgent`. |
-| `Connectivity` | `NodeConnectivity` | `Online` oder `Offline` (rein technisch über Heartbeats gesteuert). |
-| `SchedulingMode` | `NodeSchedulingMode` | `Enabled`, `Draining` oder `Disabled` (rein administrativ; bleibt bei Re-Registrierung unverändert!). |
-| `MaxConcurrentTasks` | `int` | Maximale parallele Slots auf diesem Node (Standard `1`). |
-| `CapabilitiesJson` | `string` | JSON mit verfügbaren Blender-Profilen, **exakten Versionen** (z. B. `5.3.1`), Cycles-Backends (`OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `CPU`), GPU-Namen und VRAM. |
-| `TagsJson` | `string` | Optionale Labels (z. B. `["gpu-high-vram"]`). |
-| `TokenId` | `string` | Referenz auf das zugehörige Node-Token im Secret Store. |
-| `RegisteredAtUtc` | `DateTime` | Erstregistrierung. |
-| `LastHeartbeatAtUtc` | `DateTime` | Letztes Lebenszeichen — wird durch **jeden** Node-, Render-Attempt- und Validation-Attempt-Heartbeat aktualisiert. |
-| `DrainReason` | `string?` | Optionaler Hinweis im Drain-Modus. |
+| `Id` | `Guid` | Unique node identifier. |
+| `Name` | `string` | Unique display name shown in the dashboard (e.g., `workstation-rtx4090`). |
+| `HostName` | `string` | OS host name. |
+| `OperatingSystem` | `string` | e.g., `Windows 11 24H2` or `Ubuntu 24.04`. |
+| `AgentVersion` | `string` | `RenderServer.NodeAgent` version. |
+| `Connectivity` | `NodeConnectivity` | `Online` or `Offline` (strictly driven by heartbeats). |
+| `SchedulingMode` | `NodeSchedulingMode` | `Enabled`, `Draining`, or `Disabled` (strictly administrative; preserved across re-registrations). |
+| `MaxConcurrentTasks` | `int` | Maximum concurrent slots on this node (default `1`). |
+| `CapabilitiesJson` | `string` | JSON describing installed Blender profiles, **exact versions** (e.g., `5.3.1`), Cycles backends (`OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `CPU`), GPU names, and VRAM. |
+| `TagsJson` | `string` | Optional labels (e.g., `["gpu-high-vram"]`). |
+| `TokenId` | `string` | Reference to the bound node token in the secret store. |
+| `RegisteredAtUtc` | `DateTime` | Initial registration timestamp. |
+| `LastHeartbeatAtUtc` | `DateTime` | Latest liveness timestamp — refreshed by **every** idle, render-attempt, and validation-attempt heartbeat. |
+| `DrainReason` | `string?` | Optional operator note when draining/disabled. |
 
-**Verbindliche Regeln für `RenderNode`:**
-- `POST /api/nodes/register` setzt `Connectivity = Online`, aktualisiert `CapabilitiesJson`, `HostName`, `OperatingSystem`, `AgentVersion` und `LastHeartbeatAtUtc`, **verändert `SchedulingMode` aber niemals**.
-- Neue Tasks oder Validierungen dürfen ausschließlich an Nodes mit `Connectivity == Online && SchedulingMode == Enabled` vergeben werden.
+**Mandatory `RenderNode` rules:**
+- `POST /api/nodes/register` sets `Connectivity = Online` and updates `CapabilitiesJson`, `HostName`, `OperatingSystem`, `AgentVersion`, and `LastHeartbeatAtUtc`, while **never modifying `SchedulingMode`**.
+- New render tasks and validations are dispatched exclusively to nodes where `Connectivity == Online && SchedulingMode == Enabled`.
 
-### 5.2 Erweiterungen bestehender Entitäten
+### 5.2 Extensions to Existing Entities
 
 - **`RenderTask`**:
-  - `LeaseRecoveryCount` (`int`, getrennt von `RetryCount` für echte Blender-Renderfehler).
+  - `LeaseRecoveryCount` (`int`, tracked separately from `RetryCount` for actual Blender render failures).
 - **`RenderAttempt`**:
-  - `NodeId` (`Guid?`, `null` = lokaler In-Process-Worker, sonst FK auf `RenderNode`).
-  - `NodeNameSnapshot` (`string?`, bleibt auch nach späterem Löschen eines Nodes historisch lesbar).
-  - `LeaseToken` (`Guid`, eindeutiges **Fencing-Token** pro Ausführungsversuch).
-  - `LeaseExpiresAtUtc` (`DateTime?`, absoluter Ablaufzeitpunkt bei Remote-Attempts).
+  - `NodeId` (`Guid?`, `null` = local in-process worker, otherwise FK to `RenderNode`).
+  - `NodeNameSnapshot` (`string?`, preserved for historical reporting even if a node is later removed).
+  - `LeaseToken` (`Guid`, unique **fencing token** per execution attempt).
+  - `LeaseExpiresAtUtc` (`DateTime?`, absolute lease expiration timestamp for remote attempts).
   - `LastHeartbeatAtUtc` (`DateTime?`).
 - **`RenderJob`**:
-  - `SceneRevision` (`int`, monoton steigend bei erneutem Upload im `Draft`-Status).
-  - `ScenePackageRelativePath` (`string?`, Pfad des unveränderlichen Distributionspakets im Job-Storage).
-  - `ScenePackageSha256` (`string?`, SHA-256 über **exakt die ausgelieferten Bytes** des Distributionspakets).
-  - `ScenePackageSizeBytes` (`long`, für Quotenberechnung und Node-Speicherprüfung).
-  - `ActiveValidationAttemptId` (`Guid?`, Verweis auf den aktuell autorisierten Validierungsversuch).
-  - `ValidationQueuedAtUtc` (`DateTime?`, Zeitpunkt, seit dem der Job im Status `Validating` unreserviert auf einen Node wartet; Basis für das Wartezeitlimit).
-  - `ValidationLeaseRecoveryCount` (`int`, persistenter Zähler für abgelaufene Validierungs-Leases; wird bei erneutem Enqueue aus `Draft` auf `0` zurückgesetzt).
-  - `CanCancel` wird erweitert auf `Validating`, `Queued` und `Running` (bisher nur `Queued` und `Running`).
-  - `BlenderVersionMatchPolicy` (`enum`: Standard **`Exact`**, optional `AllowPatchDifference` für `Major.Minor.*`).
-  - `BackendConsistencyPolicy` (`enum`: Standard **`StrictSameBackend`**, optional `AllowPerNodeBackend`).
+  - `SceneRevision` (`int`, monotonically incremented on each re-upload in `Draft`).
+  - `ScenePackageRelativePath` (`string?`, path to the immutable distribution package inside job storage).
+  - `ScenePackageSha256` (`string?`, SHA-256 computed over the **exact bytes** distributed to nodes).
+  - `ScenePackageSizeBytes` (`long`, used for quota accounting and node disk checks).
+  - `ActiveValidationAttemptId` (`Guid?`, points to the currently authorized validation attempt).
+  - `ValidationQueuedAtUtc` (`DateTime?`, timestamp since the job has been waiting unclaimed in `Validating`; governs queue wait timeout).
+  - `ValidationLeaseRecoveryCount` (`int`, persistent counter for expired validation leases; reset to `0` on re-enqueue from `Draft`).
+  - `CanCancel` extended to cover `Validating`, `Queued`, and `Running`.
+  - `BlenderVersionMatchPolicy` (`enum`: default **`Exact`**, optional `AllowPatchDifference` for `Major.Minor.*`).
+  - `BackendConsistencyPolicy` (`enum`: default **`StrictSameBackend`**, optional `AllowPerNodeBackend`).
 
-### 5.3 Neue Entität `RenderValidationAttempt` (Fenced Remote-Validierung)
+### 5.3 New Entity `RenderValidationAttempt` (Fenced Remote Validation)
 
-Remote-Validierung nutzt exakt dieselbe Lease- und Fencing-Mechanik wie Render-Attempts:
+Remote scene validation reuses the exact same lease and fencing design as render attempts:
 
-| Feld | Typ | Beschreibung |
+| Field | Type | Description |
 | :--- | :--- | :--- |
 | `Id` | `Guid` | `ValidationAttemptId`. |
-| `JobId` | `Guid` | Zugehöriger `RenderJob`. |
-| `SceneRevision` | `int` | Szenenrevision zum Zeitpunkt des Claims. |
-| `ScenePackageSha256` | `string` | Paket-Hash zum Zeitpunkt des Claims. |
-| `NodeId` | `Guid?` | Ausführender Node (`null` bei lokaler Validierung). |
-| `LeaseToken` | `Guid` | Eindeutiges Fencing-Token. |
-| `LeaseExpiresAtUtc` | `DateTime?` | Absoluter Lease-Ablaufzeitpunkt. |
-| `LastHeartbeatAtUtc` | `DateTime?` | Letzter Heartbeat. |
-| `Status` | `RenderAttemptStatus` | `Running`, `Completed`, `Failed`, `Cancelled`, `Interrupted` (nutzt direkt das bestehende `RenderAttemptStatus`-Enum). |
-| `DetectedBlenderVersion` | `string?` | Exakte vom Node ermittelte Blender-Version. |
-| `ResolvedBackend` | `string?` | Tatsächlich aufgelöstes Cycles-Backend (`OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `CPU`). |
-| `FallbackReason` | `string?` | Grund für eventuellen CPU-Fallback bei `ComputeDevice = Auto`. |
-| `SceneWidth` / `SceneHeight` | `int?` | Effektive erwartete Bildgröße inkl. Skalierung & Border/Crop. |
-| `EffectiveSettingsJson` | `string?` | Effektive Cycles-Einstellungen. |
-| `MissingAssetsJson` | `string?` | Liste fehlender externer Assets. |
-| `ErrorMessage` | `string?` | Fehlerdetails bei Fehlschlag. |
-| `StartedAtUtc` / `EndedAtUtc` | `DateTime` / `DateTime?` | Zeitstempel. |
+| `JobId` | `Guid` | Owning `RenderJob`. |
+| `SceneRevision` | `int` | Scene revision at claim time. |
+| `ScenePackageSha256` | `string` | Package hash at claim time. |
+| `NodeId` | `Guid?` | Executing node (`null` for local controller validation). |
+| `LeaseToken` | `Guid` | Unique fencing token. |
+| `LeaseExpiresAtUtc` | `DateTime?` | Absolute lease expiry timestamp. |
+| `LastHeartbeatAtUtc` | `DateTime?` | Last heartbeat timestamp. |
+| `Status` | `RenderAttemptStatus` | `Running`, `Completed`, `Failed`, `Cancelled`, `Interrupted`. |
+| `DetectedBlenderVersion` | `string?` | Exact Blender version reported by the executing node. |
+| `ResolvedBackend` | `string?` | Actually resolved Cycles backend (`OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `CPU`). |
+| `FallbackReason` | `string?` | Reason for any CPU fallback under `ComputeDevice = Auto`. |
+| `SceneWidth` / `SceneHeight` | `int?` | Effective expected output dimensions including scaling and crop/border. |
+| `EffectiveSettingsJson` | `string?` | Effective Cycles settings. |
+| `MissingAssetsJson` | `string?` | List of missing external asset paths. |
+| `ErrorMessage` | `string?` | Diagnostic message on failure. |
+| `StartedAtUtc` / `EndedAtUtc` | `DateTime` / `DateTime?` | Lifecycle timestamps. |
 
-### 5.4 Zwingendes WAL-Backup vor jeder EF-Core-Migration
+### 5.4 Mandatory WAL Backup Before Every EF Core Migration
 
-`DatabaseMigrationHelper.MigrateSafelyAsync` sicherte bisher nur beim Upgrade alter `EnsureCreated`-Datenbanken ohne Migrationshistorie. Das wird erweitert:
-- Vor **jeder** ausstehenden EF-Core-Migration (`(await db.Database.GetPendingMigrationsAsync()).Any()`) erstellt der Helper verpflichtend eine native SQLite-Online-Sicherung über `SqliteConnection.BackupDatabase()` (inkl. noch nicht übertragener WAL-Daten) sowie eine anschließende Prüfung mit `PRAGMA integrity_check`.
-- Schlägt das Backup oder der Integritätscheck fehl, wird die Migration abgebrochen und der Server startet nicht mit halb migriertem Schema.
-- Alte Migrations-Backups werden auf die letzten `N` Sicherungen (Standard: 5) rotiert.
-
----
-
-## 6. Unveränderliches Szenen-Distributionspaket (Storage-Vertrag)
-
-Im bisherigen `LocalJobStorage.cs` wird ein hochgeladenes `.zip`-Archiv nach dem Entpacken gelöscht (`File.Delete(uploadedFilePath)`). Für die Verteilung an Remote-Nodes ist stattdessen ein unveränderliches Distributionspaket erforderlich:
-
-1. **Einzelne `.blend`-Datei:**
-   - Behält wie im bestehenden `LocalJobStorage.cs` ihren bereinigten **ursprünglichen Dateinamen** bei und wird als unveränderliches Paket unter `package/rev_{SceneRevision}/{originalSafeFileName}.blend` gespeichert; `ScenePackageSha256` wird während des Streaming-Uploads berechnet.
-   - `SceneEntryRelativePath` ist `{originalSafeFileName}.blend`.
-2. **`.zip`-Szenenpaket:**
-   - Während des Streaming-Uploads wird das Archiv in eine temporäre Datei geschrieben und gleichzeitig gehasht (`SHA-256`).
-   - Das Archiv wird vollständig über `SafeZipExtractor` (Zip-Slip, Symlinks, ADS, reservierte Windows-Namen, Größen- und Kompressionslimits, `.blend`-Header-Validierung und Kandidaten-Ermittlung) geprüft.
-   - Das validierte Original-ZIP bleibt unverändert unter `package/rev_{SceneRevision}/scene_package.zip` gespeichert; `ScenePackageSha256` ist exakt der Hash dieser ausgelieferten Bytes.
-   - Im **Controller-Only-Modus** (`EnableLocalRenderWorker = false`) wird das temporäre Entpackverzeichnis nach der Strukturprüfung wieder gelöscht (kein doppelter Speicherverbrauch auf dem Controller).
-   - Im **Hybrid-Modus** (lokaler Worker aktiv) kann der lokale Worker ebenfalls direkt aus dem Paket in ein lokales Cache-Verzeichnis entpacken (einheitlicher Codepfad mit Remote-Nodes).
-3. **Quoten- und Speicherplatzrechnung:**
-   - `EnsureEnoughFreeSpaceForOperation` und `GetJobDiskUsageBytes` berücksichtigen explizit `package/` + eventuelles lokales Extraktionsverzeichnis + `staging/` + `output/`.
-4. **Auslieferung an Nodes:**
-   - `ClaimedRenderTask` und `ClaimedValidationTask` liefern `SceneRevision`, `ScenePackageType`, `ScenePackageSha256`, `ScenePackageSizeBytes` und `SceneEntryRelativePath` (die vom Benutzer gewählte Hauptszene) mit.
-5. **Zentrale Migration bestehender Szenen (`EnsureScenePackageAsync`):**
-   - Eine zentrale, idempotente Methode `EnsureScenePackageAsync(Guid jobId, CancellationToken ct)` wird **vor jedem Remote-Render-Claim und vor jedem Remote-Validation-Claim** (sowie optional beim Enqueue bestehender `Draft`-Jobs) ausgeführt, sobald für einen Job mit Szene (`ScenePackageType != None`) noch kein Distributionspaket existiert (`ScenePackageSha256 == null` oder Datei fehlt).
-   - Sie deckt **sämtliche** Bestandszustände ab (`Draft` mit hochgeladener Szene, `Validating`, `Queued`, `Running` beim Upgrade, `Failed`):
-     - **Einzelne `.blend`-Datei:** Kopiert die bestehende Datei unter Beibehaltung ihres ursprünglichen Dateinamens nach `package/rev_{rev}/{originalSafeFileName}.blend`, berechnet `ScenePackageSha256` und `ScenePackageSizeBytes` und übernimmt `SceneEntryRelativePath` konsistent.
-     - **Entpacktes `.zip`-Verzeichnis ohne Archiv:** Erzeugt unter einer jobbezogenen Sperre und Speicherplatzprüfung einmalig ein deterministisches `package/rev_{rev}/scene_package.zip` aus dem bestehenden `scene/`-Baum (sortierte relative Pfade, feste Zeitstempel), berechnet `ScenePackageSha256` und `ScenePackageSizeBytes` und persistiert `ScenePackageType`, `SceneRevision`, `SceneEntryRelativePath`, `ScenePackageRelativePath`, `ScenePackageSha256` und `ScenePackageSizeBytes` atomar in SQLite.
+`DatabaseMigrationHelper.MigrateSafelyAsync` runs before **any** pending EF Core migration (`(await db.Database.GetPendingMigrationsAsync()).Any()`):
+- Creates a native online SQLite backup via `SqliteConnection.BackupDatabase()` (capturing uncheckpointed WAL pages) followed by `PRAGMA integrity_check`.
+- Aborts startup immediately if backup creation or integrity verification fails so the server never starts with a half-migrated schema.
+- Rotates historical migration backups to the latest `N` files (default: 5).
 
 ---
 
-## 7. Fenced Artifact Publishing (Datenbank- UND Dateisystem-Fencing)
+## 6. Immutable Scene Distribution Package (Storage Contract)
 
-Um das Race-Condition-Szenario auszuschließen, bei dem ein verspäteter Node A eine Datei im gemeinsamen `output/`-Verzeichnis ablegt und Node B diese anschließend versehentlich als sein eigenes Ergebnis registriert, wird die Veröffentlichung zweistufig über **unveränderliche, Attempt-spezifische Pfade** umgesetzt:
+Instead of deleting uploaded `.zip` archives after extraction, every scene revision is stored as an immutable distribution package:
 
-### 7.1 Unveränderliche Pfade pro Attempt **und** Upload (`uploadId`)
-Jeder einzelne Upload erhält serverseitig eine neue eindeutige `uploadId` (`Guid.NewGuid()`), sodass selbst konkurrierende oder wiederholte Uploads desselben Attempts auf Dateisystemebene **niemals kollidieren** und echte Unveränderlichkeit garantiert bleibt:
-- **Staging während Upload & Validierung:**
-  `staging/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.tmp` (und `preview.tmp`).
-- **Veröffentlichtes Original & Vorschau (unveränderlich, pro Upload eindeutig):**
+1. **Single `.blend` file:**
+   - Retains its sanitized **original filename** under `package/rev_{SceneRevision}/{originalSafeFileName}.blend`; `ScenePackageSha256` is computed during streaming upload.
+   - `SceneEntryRelativePath` is `{originalSafeFileName}.blend`.
+2. **`.zip` scene archive:**
+   - Streamed to staging while hashing (`SHA-256`) and validated via `SafeZipExtractor` (Zip-Slip, symlinks, ADS, reserved Windows names, entry/size limits, `.blend` header checks, candidate discovery).
+   - Stored immutably at `package/rev_{SceneRevision}/scene_package.zip`; `ScenePackageSha256` matches the exact distributed bytes.
+   - No redundant permanent `scene/` copy is retained for new uploads; both local hybrid workers and remote nodes materialize isolated per-attempt working copies strictly from the verified immutable package.
+   - Two-phase revision commits ensure older revisions (`< committedRevision`) are purged only **after** SQLite commits the new revision, while failed uploads clean up only the uncommitted revision.
+3. **Quota & disk accounting:**
+   - `EnsureEnoughFreeSpaceForOperation`, `GetJobDiskUsageBytes`, and `MaterializeVerifiedSceneForLocalExecutionAsync` explicitly account for `package/`, temporary execution copies, `staging/`, and `output/`.
+4. **Delivery to nodes:**
+   - `ClaimedRemoteRenderTaskDto` and `ClaimedRemoteValidationTaskDto` include `SceneRevision`, `ScenePackageType`, `ScenePackageSha256`, `ScenePackageSizeBytes`, and `SceneEntryRelativePath`.
+5. **Central legacy migration (`EnsureScenePackageAsync`):**
+   - Executed outside the global reservation lock before every remote or local claim whenever a legacy v1 job has a scene (`ScenePackageType != None`) without a registered package hash (`ScenePackageSha256 == null`).
+   - Covers all legacy states (`Draft`, `Validating`, `Queued`, `Running`, `Failed`) for both single `.blend` files (preserving original filename) and extracted `.zip` trees (building a deterministic ZIP with sorted paths and fixed timestamps).
+   - Coordinated with concurrent uploads via a shared per-job scene lock and conditional database update; missing legacy sources are handled as job-scoped integrity failures (`DomainConflictException`) rather than HTTP 404 blockers; legacy `scene/` directories are purged only after SHA-256 verification and durable DB commit.
+
+---
+
+## 7. Fenced Artifact Publishing (Database AND Filesystem Fencing)
+
+To eliminate races where a stale node A writes into a shared `output/` directory and an authorized node B accidentally adopts node A's file, publishing uses **immutable paths scoped to both attempt and upload**:
+
+### 7.1 Immutable Paths per Attempt and Upload (`uploadId`)
+
+Every upload request receives a fresh server-generated `uploadId` (`Guid.NewGuid()`), preventing filesystem collisions even across concurrent retries of the same attempt:
+- **Staging:** `staging/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.tmp` (and `preview.tmp`).
+- **Published original & preview (immutable, unique per upload):**
   - Original: `output/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.{ext}`
-  - Vorschau: `previews/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.png`
-- `JobArtifact.RelativePath` und `JobArtifact.PreviewRelativePath` zeigen direkt auf diese unveränderlichen Pfade.
-- Einzel-Downloads (`Content-Disposition`) und ZIP-Exporte verwenden weiterhin saubere Dateinamen (`frame_0001.png` / `frame_0001.exr`), sodass Clients und Dashboard keinerlei Unterschied sehen, **weder zwei Attempts noch zwei Retries desselben Attempts auf Dateisystemebene jemals denselben Pfad teilen können**.
+  - Preview: `previews/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.png`
+- `JobArtifact.RelativePath` and `JobArtifact.PreviewRelativePath` point directly to these immutable paths.
+- Single downloads (`Content-Disposition`) and ZIP exports continue serving clean filenames (`frame_0001.png` / `frame_0001.exr`).
 
-### 7.2 Verbindlicher Ablauf bei Frame-Upload (`POST /api/nodes/attempts/{attemptId}/frames/{frame}`)
-1. **Vorab-Fencing (Fail-Fast vor Body-Transfer):**
-   Prüfung in SQLite, ob `(NodeId, AttemptId, LeaseToken)` aktiv sind, `LeaseExpiresAtUtc > UtcNow`, der Job nicht `Cancelling`/`Cancelled` ist und `frame` zur Frame-Liste des Tasks gehört. Andernfalls sofort `409 Conflict` (`lease_expired` / `attempt_not_active` / `job_cancelled`).
-2. **Registrierung des aktiven Uploads, Staging & vollständige zentrale Validierung:**
-   Vor dem ersten Dateizugriff registriert der Controller die frische `uploadId` in einem prozessweiten `ActiveUploadRegistry` (`ConcurrentDictionary<Guid, ActiveUploadLease>`), das erst im `finally`-Block **nach** DB-Commit oder eigenem Rollback wieder freigegeben wird. Original und optionale Vorschau werden per Stream unter dieser `uploadId` ins Staging geschrieben (mit atomarer Speicherplatzreservierung). Der Controller berechnet den tatsächlichen `SHA-256`, prüft ihn gegen den vom Node übermittelten Header/Metadaten-Hash (bei Abweichung `400 Bad Request`), und validiert vollständig PNG (inkl. CRC-32) bzw. OpenEXR (inkl. Offset-Table) sowie `ExpectedWidth` × `ExpectedHeight`.
-3. **Verschieben an den Upload-eigenen unveränderlichen Pfad:**
-   Atomares `File.Move` nach `output/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.{ext}` (und ggf. `previews/attempts/{attemptId}/{uploadId}/frame_{frame:D4}.png`). Da `{uploadId}` pro Request eindeutig und im `ActiveUploadRegistry` geschützt ist, kann Schritt 3 weder bei einem Retry an einer vorhandenen Datei scheitern (`IOException`) noch durch eine parallele Speicherbereinigung gelöscht werden.
-4. **Transaktionales Final-Fencing & DB-Commit (`BEGIN IMMEDIATE`):**
-   Die Datenbank entscheidet innerhalb einer Schreibtransaktion verbindlich, welcher Upload gewinnt:
-   - Prüfung: `Attempt.Id == attemptId`, `Attempt.NodeId == nodeId`, `Attempt.LeaseToken == leaseToken`, `Attempt.Status == Running`, `Attempt.LeaseExpiresAtUtc > UtcNow`, `Task.ActiveAttemptId == attemptId`, `Job.Status` ist `Queued` oder `Running`.
-   - **Idempotenz-Prüfung (verlorene HTTP-Antwort oder konkurrierender Retry):** Existiert bereits ein `Valid`-Artefakt für `(JobId, FrameNumber)`:
-     - Gehört es zu **demselben `AttemptId`** und stimmt **`Sha256` exakt überein** → Transaktion beenden, das verlierende Verzeichnis `output/attempts/{attemptId}/{uploadId}/` (und zugehörige Vorschau) löschen und die bestehende `ArtifactId` mit **`200 OK`** zurückgeben.
-     - Gehört es zu demselben `AttemptId` mit **abweichendem `Sha256`** → **`409 Conflict` (`artifact_checksum_mismatch`)**, verlierendes `{uploadId}`-Verzeichnis löschen, bestehendes Artefakt niemals überschreiben.
-     - Gehört es zu einem **anderen `AttemptId`** (anderer autorisierter Attempt war schneller oder aktueller Attempt ist ungültig) → **`409 Conflict`**, verlierendes `{uploadId}`-Verzeichnis löschen.
-   - Ist alles gültig: `JobArtifact` mit `IntegrityStatus = Valid` und den Pfaden dieser `uploadId` einfügen und Transaktion committen.
-5. **Schutz laufender Uploads & sicheres Cleanup verwaister Verzeichnisse:**
-   - **Request-Abbruch / Fehlerbehandlung nach DB-Commit:** Sobald der Datenbank-Commit erfolgreich war (`committed == true`), darf der Request-Fehlerhandler (z. B. bei Verbindungsabbruch während des Schreibens der HTTP-Antwort) **niemals** das registrierte Upload-Verzeichnis löschen. Nur bei eindeutig fehlgeschlagenem oder abgewiesenem Upload (sowie beim verlierenden Duplikat einer idempotenten Wiederholung) löscht der Request **ausschließlich seine eigene nicht referenzierte `uploadId`**. Ist das Commit-Ergebnis unklar (z. B. Exception während `CommitAsync()`), prüft der Fehlerhandler **vor** jedem Löschen nochmals gegen SQLite, ob bereits ein `JobArtifact` auf diese `uploadId` verweist (und löscht bei vorhandenem Eintrag oder nicht erreichbarer DB nicht, sondern überlässt dies dem sicheren Orphan-Cleanup). Erst danach wird die `uploadId` aus dem `ActiveUploadRegistry` ausgetragen.
-   - **Laufende Speicherbereinigung (`StorageCleanupWorker`):** Überspringt zwingend jede `uploadId`, die im `ActiveUploadRegistry` verzeichnet ist, und prüft unmittelbar vor dem Löschen eines nicht aktiven Verzeichnisses nochmals gegen SQLite (`JobArtifact.RelativePath` / `PreviewRelativePath`), dass keine Datenbankreferenz existiert (zusätzliche Sicherheitsmarge über Mindestalter im Betrieb, z. B. 5 Minuten).
-   - **Controller-Start (`ControllerBootstrapHostedService`):** Räumt sämtliche verwaisten `staging/attempts/`- und nicht in SQLite referenzierten `{uploadId}`-Verzeichnisse (z. B. nach Absturz zwischen Schritt 3 und Schritt 4) vollständig auf, **bevor** die HTTP-Endpunkte neue Uploads entgegennehmen.
+### 7.2 Mandatory Frame-Upload Flow (`POST /api/nodes/attempts/{attemptId}/frames/{frame}`)
+
+1. **Pre-fencing (fail-fast before streaming body):** Verify `(NodeId, AttemptId, LeaseToken)` is active, `LeaseExpiresAtUtc > UtcNow`, job is not `Cancelling`/`Cancelled`, and `frame` belongs to the task. Otherwise immediately return `409 Conflict`.
+2. **Active-upload registration, staging & central validation:** Register `uploadId` in the process-wide `ActiveUploadRegistry` before any file write (released only in `finally` after commit/rollback). Stream original and optional preview with disk reservations, verify `SHA-256` against the node-supplied checksum (`400 Bad Request` on mismatch), and validate full PNG (including CRC-32) / OpenEXR integrity and `ExpectedWidth × ExpectedHeight`.
+3. **Move to upload-unique immutable path:** Atomic `File.Move` to `output/attempts/{attemptId}/{uploadId}/...` (and preview path). Because `uploadId` is unique and registered in `ActiveUploadRegistry`, step 3 can neither collide with retries nor be swept by concurrent cleanup.
+4. **Transactional final fencing & DB commit:** Inside a write transaction verify `Attempt.Id`, `NodeId`, `LeaseToken`, `Status == Running`, `LeaseExpiresAtUtc > UtcNow`, `Task.ActiveAttemptId == attemptId`, and job status `Queued`/`Running`:
+   - **Idempotent duplicate check:** If a `Valid` artifact already exists for `(JobId, FrameNumber)`:
+     - Same `AttemptId` and identical `Sha256` → delete the losing `{uploadId}` files and return the existing `ArtifactId` with **`200 OK`**.
+     - Same `AttemptId` with different `Sha256` → **`409 Conflict` (`artifact_checksum_mismatch`)**, delete losing `{uploadId}`, never overwrite.
+     - Different `AttemptId` → **`409 Conflict`**, delete losing `{uploadId}`.
+   - Otherwise insert `JobArtifact` (`IntegrityStatus = Valid`), extend the attempt lease monotonically (`Max(existingExpiry, commitNow + LeaseDurationSeconds)`), and commit.
+5. **Post-commit error safety & orphan cleanup:**
+   - Once committed (`committed == true`), request error handlers (e.g., dropped HTTP response connection) **never** delete registered files; on ambiguous commit failures, the handler re-checks SQLite before deleting anything.
+   - `RetentionCleanupWorker` skips any `uploadId` in `ActiveUploadRegistry`, enforces a minimum age threshold, and re-verifies SQLite references before removing unreferenced folders.
+   - `ControllerBootstrapHostedService` sweeps all orphaned `staging/attempts/`, unreferenced `{uploadId}`, and crashed local `validation/`/`attempts/` directories before HTTP endpoints open.
 
 ---
 
-## 8. Exaktes Lease-, Heartbeat- und Lebenszyklus-Protokoll
+## 8. Exact Lease, Heartbeat, and Lifecycle Protocol
 
-### 8.1 Mathematische und zeitliche Lease-Regeln (verbindlich)
+### 8.1 Binding Lease Rules
 
-- **Gleitende, absolute Verlängerung (niemals additiv!):**
+- **Sliding, monotonic absolute renewal (never additive, never pulled back):**
   ```csharp
-  attempt.LeaseExpiresAtUtc = utcNow.AddSeconds(_multiNodeOptions.LeaseDurationSeconds);
+  var candidateExpiry = utcNow.AddSeconds(_multiNodeOptions.LeaseDurationSeconds);
+  attempt.LeaseExpiresAtUtc = attempt.LeaseExpiresAtUtc.Value > candidateExpiry
+      ? attempt.LeaseExpiresAtUtc.Value
+      : candidateExpiry;
   attempt.LastHeartbeatAtUtc = utcNow;
   node.LastHeartbeatAtUtc = utcNow;
   node.Connectivity = NodeConnectivity.Online;
   ```
-  Mit den Standardwerten `HeartbeatIntervalSeconds = 15`, `LeaseDurationSeconds = 60` und `WatchdogIntervalSeconds = 15` beträgt die maximale Zeit bis zur **Freigabe zur Neuvergabe** durch den Watchdog **konstant ≤ 75 Sekunden** nach dem letzten Heartbeat — unabhängig davon, ob der Node 1 Minute oder 10 Stunden gerendert hat *(die tatsächliche Übernahme hängt anschließend noch von einem freien Node und dessen Claim-Intervall ab)*.
-- **Sofortiger Heartbeat-Start:**
-  Der Node startet die Heartbeat-Schleife **unmittelbar nach Erhalt der Claim-Antwort** — noch **vor** Szenen-Download und Entpacken — und hält sie aktiv über die gesamte Dauer von Download, Extraktion, Blender-Rendering und abschließendem Frame-/Log-Upload bis zum erfolgreichen `complete`. Ein 5-minütiger Download einer 1-GB-Szene hält den Lease durchgehend gültig.
-- **Keine Wiederbelebung abgelaufener Leases:**
-  Ist in der Datenbank `attempt.LeaseExpiresAtUtc <= utcNow`, `attempt.Status != Running` oder `task.ActiveAttemptId != attempt.Id`, lehnt der Controller den Heartbeat zwingend mit **`409 Conflict` (`lease_expired`)** ab. Ein abgelaufener Lease wird niemals verlängert.
-- **Selbstabschaltung auf dem Node (Client-Side Lease Guard ab Sendezeitpunkt):**
-  Der Node erfasst den monotonen Zeitstempel (`Stopwatch.GetTimestamp()`) **unmittelbar vor dem Absenden** sowohl des initialen `claim`-Requests als auch jedes `heartbeat`-Requests (`requestSentAt`). Erst wenn der Controller diese Anfrage mit `200 OK` bestätigt, setzt der Node `lastConfirmedLeaseOrigin = requestSentAt`. Erreicht `Stopwatch.GetElapsedTime(lastConfirmedLeaseOrigin)` den Schwellenwert `LeaseDurationSeconds - SelfFenceSafetyMarginSeconds` (z. B. `60 s - 5 s = 55 s`), **beendet der Node seinen Blender-Prozess eigenständig** und verwirft die lokalen Temp-Dateien. Da der Controller den Lease frühestens zum Zeitpunkt `requestSentAt` verlängert haben kann, schaltet der Node auch bei verzögerten HTTP-Antworten (z. B. 10 s Latenz) **streng vor** dem tatsächlichen Lease-Ablauf auf dem Controller ab.
-- **Benutzerabbruch:**
-  Heartbeat antwortet mit `{ "shouldCancel": true, "reason": "UserRequested" }`. Der Node terminiert Blender umgehend und sendet `complete` mit `WasCancelled = true`.
-- **Node-Host-Shutdown:**
-  Bei regulärem Dienst-Stopp beendet der Node Blender geordnet und sendet (mit kurzem Timeout von 5 s) `complete` mit `WasHostShutdown = true`. Der Controller markiert den Attempt als `Interrupted` und reiht fehlende Frames **ohne Verbrauch des Retry-Budgets** wieder ein.
+  With default settings (`HeartbeatIntervalSeconds = 15`, `LeaseDurationSeconds = 60`, `WatchdogIntervalSeconds = 15`), a failed node's task becomes **eligible for reassignment within ≤ 75 seconds** of its last heartbeat regardless of total prior render duration. Because renewals are monotonic, restarting the controller with a shorter `LeaseDurationSeconds` never prematurely invalidates an already-promised lease even if a heartbeat response is lost in transit.
+- **Immediate heartbeat start:** Heartbeats start immediately after receiving a claim — covering scene download, extraction, Blender execution, and final frame/log uploads until `complete`.
+- **No lease resurrection:** If `LeaseExpiresAtUtc <= utcNow`, `Status != Running`, or `ActiveAttemptId != attemptId`, the controller rejects the heartbeat with **`409 Conflict` (`lease_expired`)**.
+- **Client-side self-fencing (`ClientSideLeaseGuard`):** The agent records `Stopwatch.GetTimestamp()` immediately **before sending** each claim or heartbeat (`requestSentAt`). On `200 OK`, it atomically updates the monotonic origin, the actually granted lease duration (`LeaseExpiresAtUtc - ServerUtcNow`), and any updated controller timing parameters (`SelfFenceSafetyMarginSeconds`, `HeartbeatIntervalSeconds`). An independent 250 ms in-memory watchdog (never blocked by hung HTTP sockets) terminates Blender strictly before controller lease expiry. Next heartbeat delays are dynamically computed from remaining safe lease time, and slow claims trigger an immediate confirmation heartbeat.
+- **User cancellation:** Heartbeat replies `{ "shouldCancel": true, "reason": "UserRequested" }`; the agent terminates Blender and sends `complete` with `WasCancelled = true`.
+- **Node host shutdown:** On graceful service stop, the agent stops Blender cleanly and sends `complete` with `WasHostShutdown = true` (bounded by a 5 s timeout). The controller marks the attempt `Interrupted` and requeues missing frames **without consuming retry budgets**.
 
-### 8.2 Sequenzdiagramm (inkl. sofortigem Heartbeat & Fenced Publishing)
+### 8.2 Sequence Diagram
 
 ```mermaid
 sequenceDiagram
     participant Node as RenderServer.NodeAgent
     participant Ctrl as Controller (/api/nodes)
     participant DB as SQLite (Queue)
-    participant Store as Job-Storage
-    participant Blender as Blender CLI (lokal auf Node)
+    participant Store as Job Storage
+    participant Blender as Blender CLI (on Node)
 
     Node->>Ctrl: POST /api/nodes/register (Capabilities, Version, Slots)
-    Ctrl->>DB: Connectivity=Online (SchedulingMode unverändert!)
-    Ctrl-->>Node: 200 OK (NodeId, Heartbeat=15s, Lease=60s)
+    Ctrl->>DB: Connectivity=Online (SchedulingMode preserved!)
+    Ctrl-->>Node: 200 OK (NodeId, Heartbeat=15s, Lease=60s, SafetyMargin=5s)
 
     Node->>Ctrl: POST /api/nodes/{nodeId}/tasks/claim
-    Ctrl->>DB: Atomarer Claim + LeaseExpiresAtUtc = UtcNow + 60s
-    Ctrl-->>Node: 200 OK (AttemptId, LeaseToken, SceneSha256, PendingFrames)
+    Ctrl->>DB: Atomic claim + LeaseExpiresAtUtc = UtcNow + 60s
+    Ctrl-->>Node: 200 OK (AttemptId, LeaseToken, SceneSha256, PendingFrames, Timings)
 
-    par Sofortige Heartbeat-Schleife (alle 15 s ab Claim bis Complete)
-        loop Solange Attempt aktiv
+    par Immediate Heartbeat Loop (from Claim through Complete)
+        loop While attempt active
             Node->>Ctrl: POST /api/nodes/{nodeId}/attempts/{attemptId}/heartbeat (LeaseToken, Phase, Progress)
-            Ctrl->>DB: LeaseExpiresAtUtc = UtcNow + 60s; Node.LastHeartbeat = UtcNow
-            Ctrl-->>Node: 200 OK ({ shouldCancel: false, leaseExpiresAtUtc })
+            Ctrl->>DB: Monotonic lease renewal; Node.LastHeartbeat = UtcNow
+            Ctrl-->>Node: 200 OK ({ shouldCancel: false, leaseExpiresAtUtc, serverUtcNow, timings })
         end
-    and Arbeitsablauf (Download → Render → Fenced Upload → Complete)
-        alt Szene (ScenePackageSha256) nicht im lokalen Cache
+    and Execution Flow (Download -> Render -> Fenced Upload -> Complete)
+        alt Scene (ScenePackageSha256) not in local cache
             Node->>Ctrl: GET /api/nodes/jobs/{jobId}/scene (If-None-Match)
-            Ctrl->>Store: Unveränderliches Paket streamen
+            Ctrl->>Store: Stream immutable package
             Ctrl-->>Node: 200 OK (Stream + X-Scene-Sha256)
-            Node->>Node: SHA-256 prüfen & sicher in Cache entpacken
+            Node->>Node: Verify SHA-256 & materialize into canonical cache
         end
 
-        Node->>Blender: Blender starten (PendingFrames, exakte Version & Backend)
+        Node->>Blender: Launch Blender (PendingFrames, policy-checked version & backend)
 
-        loop Pro gerendertem Frame N
+        loop Per rendered frame N
             Blender-->>Node: RenderServerPreview: frame=N
             Node->>Ctrl: POST /api/nodes/attempts/{attemptId}/frames/{N} (LeaseToken, Sha256, Stream)
-            Ctrl->>Store: Staging → PNG/EXR/Auflösung/SHA-256 prüfen → output/attempts/{attemptId}/{uploadId}/
-            Ctrl->>DB: Transaktionales Final-Fencing → JobArtifact (Valid) committen
+            Ctrl->>Store: Stage -> verify PNG/EXR/Resolution/SHA-256 -> output/attempts/{attemptId}/{uploadId}/
+            Ctrl->>DB: Transactional final fencing -> commit JobArtifact (Valid)
             Ctrl-->>Node: 200 OK (ArtifactId)
         end
 
         Blender-->>Node: ExitCode 0
         Node->>Ctrl: POST /api/nodes/attempts/{attemptId}/complete (LeaseToken, Result, Log)
-        Ctrl->>DB: Attempt & Task abschließen, Jobstatus neu berechnen
+        Ctrl->>DB: Finalize attempt & task, evaluate job status
         Ctrl-->>Node: 200 OK
     end
 ```
 
 ---
 
-## 9. Node-API Spezifikation (`/api/nodes/**`)
+## 9. Node API Specification (`/api/nodes/**`)
 
-Alle Endpunkte erfordern bei aktiviertem `Security:RequireHttps = true` (Standard in Produktion) **verbindlich HTTPS** (ohne HTTPS antwortet der Controller mit `426 Upgrade Required`; nur für lokale Entwicklung/Tests per `Security:RequireHttps = false` abschaltbar) sowie ein gültiges **`X-Node-Token`** (Autorisierungs-Policy `NodeOnly`). Client-API-Keys (`X-Api-Key`) erhalten grundsätzlich `401`/`403`. Das `X-Node-Token` ist fest an eine `NodeId` gebunden; jede Anfrage prüft `AuthenticatedNodeId == routeNodeId` bzw. `attempt.NodeId`.
+When `Security:RequireHttps = true` (default in production), all endpoints strictly require **HTTPS** (unencrypted requests receive `426 Upgrade Required`; configurable to `false` only for local development/tests) plus a valid **`X-Node-Token`** (`NodeOnly` authorization policy). Client API keys (`X-Api-Key`) are rejected with `401`/`403`. Each `X-Node-Token` is bound to a single `NodeId` verified against every route and attempt.
 
-**Gemeinsames Slot-Budget (Render- und Validierungs-Claims):**
-Da sowohl Render-Tasks als auch Szenen-Validierungen einen Blender-Prozess starten, teilen sich beide dieselbe atomare Reservierungssperre und dasselbe Slot-Budget pro Node:
+**Shared slot budget (render and validation claims):** Because both render tasks and scene validations spawn Blender processes, both share the same atomic reservation lock and per-node slot budget:
 ```csharp
 var occupiedSlots = activeRenderAttempts + activeValidationAttempts;
 var canClaim = occupiedSlots < node.MaxConcurrentTasks;
 ```
 
-| Methode | Pfad | Zweck | Statuscodes |
+| Method | Path | Purpose | Status Codes |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/nodes/register` | Registriert/aktualisiert Node & Capabilities; setzt `Connectivity = Online`, belässt `SchedulingMode` unverändert. | `200`, `401`, `403`, `426` |
-| `POST` | `/api/nodes/{nodeId}/heartbeat` | Leerlauf-Lebenszeichen (aktualisiert `LastHeartbeatAtUtc`, liefert `SchedulingMode`). | `200`, `401`, `403`, `404`, `426` |
-| `POST` | `/api/nodes/{nodeId}/tasks/claim` | Atomare Reservierung eines passenden Render-Tasks (`Connectivity == Online && SchedulingMode == Enabled`, Capability-Match, `occupiedSlots < MaxConcurrentTasks`, inkl. `EnsureScenePackageAsync`). | `200`, `204`, `403`, `426` |
-| `POST` | `/api/nodes/{nodeId}/attempts/{attemptId}/heartbeat` | Gleitende Lease-Verlängerung (`UtcNow + LeaseDuration`), Fortschritt/Log-Tail, liefert `shouldCancel` & `leaseExpiresAtUtc`. Aktualisiert auch `RenderNode.LastHeartbeatAtUtc`. | `200`, `409` (Lease abgelaufen) |
-| `GET` | `/api/nodes/jobs/{jobId}/scene` | Streamt unveränderliches Distributionspaket (nur bei aktivem Render- oder Validation-Lease auf `jobId`). Unterstützt `If-None-Match` (`ScenePackageSha256`). | `200`, `304`, `403`, `404` |
-| `POST` | `/api/nodes/attempts/{attemptId}/frames/{frame}` | Fenced Multipart-Stream-Upload unter eindeutiger `uploadId` (Original + Preview + `LeaseToken` + `Sha256`). Idempotent bei identischem Attempt & Hash (`200`), `409` bei abweichendem Hash oder ungültigem Lease. | `200`, `400`, `409` |
-| `POST` | `/api/nodes/attempts/{attemptId}/complete` | Fenced Abschlussmeldung (`LeaseToken`, Status, `WasHostShutdown`, `ExitCode`, `DeviceInfoJson`, Log-Upload). **Idempotent:** Wiederholung mit identischem `(NodeId, AttemptId, LeaseToken)` und übereinstimmendem Endstatus nach verlorener HTTP-Antwort liefert `200 OK`; abweichendes Ergebnis oder falsches Token liefert `409 Conflict`. | `200`, `409` |
-| `POST` | `/api/nodes/{nodeId}/validations/claim` | Atomare Reservierung einer ausstehenden Szenen-Validierung (`Connectivity == Online && SchedulingMode == Enabled`, Capability-Match, **gemeinsames Slot-Budget `occupiedSlots < MaxConcurrentTasks`**, inkl. `EnsureScenePackageAsync`). Liefert `ValidationAttemptId`, `LeaseToken`, `SceneRevision`, `ScenePackageSha256`. | `200`, `204`, `403`, `426` |
-| `POST` | `/api/nodes/{nodeId}/validations/{validationAttemptId}/heartbeat` | Gleitende Lease-Verlängerung für laufende Remote-Validierung (`UtcNow + LeaseDuration`), liefert `shouldCancel`. Aktualisiert `RenderNode.LastHeartbeatAtUtc`. | `200`, `409` |
-| `POST` | `/api/nodes/validations/{validationAttemptId}/complete` | Fenced Abschluss der Remote-Validierung (`LeaseToken`, `ScenePackageSha256`, `DetectedBlenderVersion`, `ResolvedBackend`, `SceneWidth`, `SceneHeight`, `MissingAssets`, `EffectiveSettingsJson`). **Idempotent** bei wiederholtem Abschluss mit identischem `(NodeId, ValidationAttemptId, LeaseToken)` und übereinstimmendem Ergebnis (`200 OK`), sonst `409 Conflict`. | `200`, `409` |
+| `POST` | `/api/nodes/register` | Register/update node & capabilities; sets `Connectivity = Online`, preserves `SchedulingMode`. | `200`, `401`, `403`, `426` |
+| `POST` | `/api/nodes/{nodeId}/heartbeat` | Idle liveness heartbeat (refreshes `LastHeartbeatAtUtc`, returns `SchedulingMode` and current timing parameters). | `200`, `401`, `403`, `404`, `426` |
+| `POST` | `/api/nodes/{nodeId}/tasks/claim` | Atomically claim a matching render task (`Connectivity == Online && SchedulingMode == Enabled`, capability match, `occupiedSlots < MaxConcurrentTasks`, including `EnsureScenePackageAsync`). | `200`, `204`, `403`, `426` |
+| `POST` | `/api/nodes/{nodeId}/attempts/{attemptId}/heartbeat` | Monotonic sliding lease renewal, progress/log tail, returns `shouldCancel`, `leaseExpiresAtUtc`, `serverUtcNow`, and current timings. Also refreshes `RenderNode.LastHeartbeatAtUtc`. | `200`, `409` |
+| `GET` | `/api/nodes/jobs/{jobId}/scene` | Stream immutable distribution package (only with an active render or validation lease on `jobId`). Supports `If-None-Match` (`ScenePackageSha256`). | `200`, `304`, `403`, `404` |
+| `POST` | `/api/nodes/attempts/{attemptId}/frames/{frame}` | Fenced multipart upload under unique `uploadId` (original + preview + `LeaseToken` + `Sha256`). Idempotent on identical attempt & hash (`200`), `409` on mismatch or expired lease. | `200`, `400`, `409` |
+| `POST` | `/api/nodes/attempts/{attemptId}/complete` | Fenced completion report (`LeaseToken`, outcome, `WasHostShutdown`, `ExitCode`, `DeviceInfoJson`, log content). Idempotent on matching `(NodeId, AttemptId, LeaseToken)` and outcome (`200`), else `409`. | `200`, `409` |
+| `POST` | `/api/nodes/{nodeId}/validations/claim` | Atomically claim a pending scene validation using the shared slot budget (`occupiedSlots < MaxConcurrentTasks`) and `EnsureScenePackageAsync`. | `200`, `204`, `403`, `426` |
+| `POST` | `/api/nodes/{nodeId}/validations/{validationAttemptId}/heartbeat` | Monotonic sliding lease renewal for active remote validation; returns `shouldCancel` and current timings. Refreshes `RenderNode.LastHeartbeatAtUtc`. | `200`, `409` |
+| `POST` | `/api/nodes/validations/{validationAttemptId}/complete` | Fenced remote validation completion (`LeaseToken`, `ScenePackageSha256`, `DetectedBlenderVersion`, `ResolvedBackend`, `SceneWidth`, `SceneHeight`, `MissingAssets`, `EffectiveSettingsJson`). Idempotent on matching `(NodeId, ValidationAttemptId, LeaseToken)` and outcome (`200`), else `409`. | `200`, `409` |
 
 ---
 
-## 10. Controller-Neustart, Watchdog, Konsistenz & Szenen-Cache
+## 10. Controller Restart, Watchdog, Consistency & Scene Cache
 
-### 10.1 Controller-Neustart (`ControllerBootstrapHostedService` / Startup-Recovery)
+### 10.1 Controller Restart (`ControllerBootstrapHostedService` / Startup Recovery)
 
-Anders als im Single-Node-MVP dürfen laufende Remote-Attempts bei einem regulären Neustart des Controllers **nicht pauschal abgebrochen** werden. Die Startup-Recovery unterscheidet explizit:
+Unlike single-node MVP, active remote attempts must **not** be aborted across a routine controller restart:
 
-| Zustand beim Controller-Neustart | Verbindliches Verhalten |
+| State at Controller Restart | Mandatory Behavior |
 | :--- | :--- |
-| **Lokaler Render-/Validation-Attempt (`NodeId == null`)** | Als `Interrupted` markieren (lokaler Blender-Prozess endete mit dem Controller) und fehlende Frames/Validierung neu einreihen. |
-| **Remote-Attempt (`NodeId != null`) mit gültigem Lease (`LeaseExpiresAtUtc > UtcNow`) und aktivem Job** | **Unverändert im Status `Running` belassen.** Der Node rendert weiter und setzt seine Heartbeats fort, sobald der Controller wieder erreichbar ist. |
-| **Remote-Attempt (`NodeId != null`) mit abgelaufenem Lease (`LeaseExpiresAtUtc <= UtcNow`)** | Nach derselben verbindlichen Entscheidungsreihenfolge wie im `LeaseExpirationWorker` (Abschnitt 10.2) auswerten: bei vollständig vorhandenen gültigen Frames als `Completed` abschließen, sonst fehlende Frames bzw. Validierung neu einreihen. |
-| **Job im Status `Cancelling`** | Lokale Attempts und abgelaufene Remote-Attempts sofort als `Cancelled` abschließen; noch laufende Remote-Attempts mit gültigem Lease erhalten beim nächsten Heartbeat `shouldCancel = true` (oder werden nach Lease-Ablauf als `Cancelled` finalisiert). Abgebrochene Jobs werden **niemals** neu vergeben. |
-| **Ausstehende Validierung ohne aktiven Attempt (`Job.Status == Validating`, `ActiveValidationAttemptId == null`)** | Da die bisherige `JobValidationQueue` nur ein flüchtiger In-Memory-`Channel<Guid>` ist, sucht die Startup-Recovery alle Jobs im Status `Validating` ohne aktiven gültigen Attempt und stellt sie persistent wieder zur lokalen oder Remote-Validierung bereit (kein hängengebliebener `Validating`-Job nach Neustart). |
-| **Ungeprüfte Bestandsartefakte (`IntegrityStatus == Unverified`)** | Weiterhin global über alle Job-Status hinweg beim Start gegen SHA-256 und Bildintegrität validieren. |
-| **Verwaiste Upload-Verzeichnisse (`staging/attempts/`, unreferenzierte `{uploadId}`-Ordner)** | Vor der Freigabe der HTTP-Endpunkte bereinigen, solange keine aktiven Uploads laufen. |
+| **Local render/validation attempt (`NodeId == null`)** | Mark `Interrupted` (local Blender process ended with the controller), clean up orphaned local work directories, and requeue pending frames/validation. |
+| **Remote attempt (`NodeId != null`) with valid lease (`LeaseExpiresAtUtc > UtcNow`) and active job** | **Preserve as `Running`.** The node keeps rendering and resumes heartbeats once the controller returns. |
+| **Remote attempt (`NodeId != null`) with expired lease (`LeaseExpiresAtUtc <= UtcNow`)** | Evaluate using the exact same priority order as `LeaseExpirationWorker` (Section 10.2): complete if all frames are valid, otherwise requeue missing frames/validation. |
+| **Job in `Cancelling`** | Immediately finalize local and expired remote attempts as `Cancelled`; active remote attempts with valid leases receive `shouldCancel = true` on their next heartbeat (or finalize on expiry). Cancelled jobs are **never** reassigned. |
+| **Unclaimed `Validating` job (`ActiveValidationAttemptId == null`)** | Re-expose persistently for local or remote validation (since the in-memory `JobValidationQueue` channel is volatile) and enforce `MaxValidationQueueWaitSeconds`. |
+| **Unverified legacy artifacts (`IntegrityStatus == Unverified`)** | Validate globally across all job statuses against SHA-256 and image integrity before permitting downloads or reuse. |
+| **Orphaned uploads, workdirs & superseded scene revisions** | Sweep before opening HTTP endpoints; verify migrated package SHA-256 before deleting any leftover legacy `scene/` directory. |
 
-### 10.2 `LeaseExpirationWorker` (Controller, alle 15 Sekunden)
-- **Abgelaufene `RenderAttempt`-Zeilen (`Status == Running && LeaseExpiresAtUtc <= UtcNow`):**
-  - Löst `Task.ActiveAttemptId` auf `null` und prüft alle erwarteten Frames des Tasks gegen `JobArtifacts` mit `IntegrityStatus == Valid` in verbindlicher Reihenfolge (**Prüfen vor Erhöhen**, sodass `MaxLeaseRecoveriesPerTask = N` exakt `N` Wiederherstellungen erlaubt — bei `1` genau `1`, bei `3` genau `3`):
+### 10.2 `LeaseExpirationWorker` (Controller, every 15 seconds)
 
-    | Priorität | Bedingung | Attempt-Status | Task-Status & Aktion |
+- **Expired `RenderAttempt` rows (`Status == Running && LeaseExpiresAtUtc <= UtcNow`):**
+  - Clears `Task.ActiveAttemptId` and evaluates expected frames against `Valid` `JobArtifacts` using **check-before-increment** (`MaxLeaseRecoveriesPerTask = N` allows exactly `N` recoveries):
+
+    | Priority | Condition | Attempt Status | Task Status & Action |
     | :---: | :--- | :--- | :--- |
-    | 1 | Benutzerabbruch angefordert (`Job.Status` ist `Cancelling` oder `Cancelled`) | `Cancelled` | **`Cancelled`** (Job ggf. finalisieren) |
-    | 2 | **Alle erwarteten Frames des Tasks sind nachweislich `Valid`** *(z. B. Node-Absturz direkt vor `complete`)* | `Interrupted` *(Nachvollziehbarkeit)* | **`Completed`** (kein Verbrauch von `LeaseRecoveryCount`; Jobstatus neu berechnen) |
-    | 3 | Frames fehlen und `task.LeaseRecoveryCount < MaxLeaseRecoveriesPerTask` | `Interrupted` | `task.LeaseRecoveryCount++`, **`Queued`** (nur fehlende Frames rendern) |
-    | 4 | Frames fehlen und `task.LeaseRecoveryCount >= MaxLeaseRecoveriesPerTask` | `Interrupted` | **`Failed`** (`"Maximale Anzahl an Lease-Wiederherstellungen überschritten"`); Jobstatus über `EvaluateStatusFromTasks` neu berechnen |
+    | 1 | User cancellation requested (`Job.Status` is `Cancelling` or `Cancelled`) | `Cancelled` | **`Cancelled`** (finalize job if no active tasks remain) |
+    | 2 | **All expected frames are `Valid`** *(e.g., node crashed right before `complete`)* | `Interrupted` *(audit trail)* | **`Completed`** (no `LeaseRecoveryCount` consumed; recalculate job status) |
+    | 3 | Frames missing and `task.LeaseRecoveryCount < MaxLeaseRecoveriesPerTask` | `Interrupted` | `task.LeaseRecoveryCount++`, **`Queued`** (re-render only missing frames) |
+    | 4 | Frames missing and `task.LeaseRecoveryCount >= MaxLeaseRecoveriesPerTask` | `Interrupted` | **`Failed`** (`"Maximum lease recoveries exceeded"`); recalculate job status |
 
-  - **Manueller Task-Retry (`JobService.RetryTaskAsync`):** Setzt ausdrücklich sowohl `task.RetryCount = 0` als auch **`task.LeaseRecoveryCount = 0`** zurück, damit ein manuell neu gestarteter Task wieder das volle Lease-Budget erhält.
+  - **Manual task retry:** Resets both `task.RetryCount = 0` and **`task.LeaseRecoveryCount = 0`**.
 
-- **Abgelaufene `RenderValidationAttempt`-Zeilen (`Status == Running && LeaseExpiresAtUtc <= UtcNow`):**
-  - Löst `Job.ActiveValidationAttemptId` auf `null` und markiert den Attempt als `Interrupted` (bei Abbruch als `Cancelled`, Job → `Cancelled`).
-  - Verwendet **exakt dieselbe Prüfen-vor-Erhöhen-Logik** wie beim Render-Task (`MaxLeaseRecoveriesPerValidation = N` erlaubt exakt `N` Wiederherstellungen):
-    - Solange `job.ValidationLeaseRecoveryCount < MaxLeaseRecoveriesPerValidation` (Standard: `3`): `job.ValidationLeaseRecoveryCount++`, `job.ValidationQueuedAtUtc = utcNow`, Job bleibt im Status `Validating` und wird erneut zur Validierung freigegeben.
-    - **Bei Ausschöpfung (`job.ValidationLeaseRecoveryCount >= MaxLeaseRecoveriesPerValidation`):** Da zu diesem Zeitpunkt noch keine `RenderTask`-Zeilen existieren (Task-Retry wäre nicht anwendbar), wechselt der Job analog zu bisherigen Validierungsfehlern mit aussagekräftiger `ErrorMessage` **zurück in `RenderJobStatus.Draft`** (`ValidationQueuedAtUtc = null`). Der Benutzer kann den Auftrag dadurch jederzeit erneut über `POST /api/jobs/{id}/enqueue` validieren lassen (wobei `ValidationLeaseRecoveryCount` auf `0` zurückgesetzt wird).
+- **Expired `RenderValidationAttempt` rows (`Status == Running && LeaseExpiresAtUtc <= UtcNow`):**
+  - Clears `Job.ActiveValidationAttemptId` and marks the attempt `Interrupted` (or `Cancelled` if user-cancelled).
+  - Applies the **exact same check-before-increment rule** (`MaxLeaseRecoveriesPerValidation = N` allows exactly `N` recoveries):
+    - While `job.ValidationLeaseRecoveryCount < MaxLeaseRecoveriesPerValidation` (default `3`): increment counter, refresh `ValidationQueuedAtUtc`, keep job `Validating`.
+    - **When exhausted:** Because no `RenderTask` rows exist yet, transition the job back to **`RenderJobStatus.Draft`** with diagnostics (`ValidationQueuedAtUtc = null`) so the user can re-enqueue via `POST /api/jobs/{id}/enqueue` (which resets `ValidationLeaseRecoveryCount = 0`).
 
-- **Wartezeitlimit & Abbruch während `Validating` ohne aktiven Attempt:**
-  - Befindet sich ein Job im Status `Validating` mit `ActiveValidationAttemptId == null` (z. B. der letzte passende Node ging direkt vor dem Validation-Claim offline) und überschreitet `ValidationQueuedAtUtc + MaxValidationQueueWaitSeconds <= UtcNow` (Standard: `300 s`), wechselt der Watchdog den Job mit klarer Diagnose (`"Kein passender Render-Node innerhalb des Validierungs-Wartezeitlimits verfügbar"`) **zurück in `RenderJobStatus.Draft`**, sodass er jederzeit erneut eingereiht oder geändert werden kann.
-  - Ein Benutzerabbruch (`POST /api/jobs/{id}/cancel`) ist ausdrücklich auch im Status `Validating` zulässig: ohne aktiven Attempt erfolgt sofortiger Übergang nach `Cancelled`; bei aktivem Validation-Attempt Übergang nach `Cancelling` mit `shouldCancel = true` im Validation-Heartbeat (bzw. Abbruch des lokalen Tokens).
-- **Offline-Erkennung:** Setzt `RenderNode.Connectivity = Offline`, sobald `LastHeartbeatAtUtc < UtcNow - NodeOfflineThresholdSeconds` (Standard `45 s`), ohne `SchedulingMode` anzutasten.
+- **Unclaimed `Validating` queue timeout & cancellation:**
+  - If `Job.Status == Validating && ActiveValidationAttemptId == null` and `ValidationQueuedAtUtc + MaxValidationQueueWaitSeconds <= UtcNow` (default `300 s`), return the job to `Draft` with clear diagnostics.
+  - User cancellation (`POST /api/jobs/{id}/cancel`) is explicitly supported during `Validating`.
+- **Offline detection:** Marks `RenderNode.Connectivity = Offline` once `LastHeartbeatAtUtc < UtcNow - NodeOfflineThresholdSeconds` (default `45 s`) without altering `SchedulingMode`.
 
-### 10.3 Konsistenzregeln für Blender-Version und Cycles-Backend
+### 10.3 Blender Version and Cycles Backend Consistency Policies
 
-Die Konsistenzgarantien aus [CONCEPT.md](CONCEPT.md) bleiben standardmäßig unverändert erhalten:
-
-| Einstellung | Standard (v1-kompatibel) | Explizite Lockerung (pro Job wählbar) |
+| Setting | Default (v1-compatible) | Opt-in Relaxation (per Job) |
 | :--- | :--- | :--- |
-| **Blender-Version** | **`Exact`** (exakte Version aus der Validierung, z. B. `5.3.1`) | `AllowPatchDifference` (`5.3.x`, identische Major.Minor-Version) |
-| **Cycles-Backend** | **`StrictSameBackend`** (alle Tasks nutzen das validierte Backend, z. B. `OPTIX` oder `CPU`) | `AllowPerNodeBackend` (bei `ComputeDevice = Auto` wählt jeder Node sein bestes lokales Backend) |
+| **Blender Version** | **`Exact`** (exact version recorded during validation, e.g., `5.3.1`) | `AllowPatchDifference` (`5.3.x`, identical `Major.Minor`) |
+| **Cycles Backend** | **`StrictSameBackend`** (all tasks use the validated backend, e.g., `OPTIX` or `CPU`) | `AllowPerNodeBackend` (under `ComputeDevice = Auto`, each executing node selects its best local backend) |
 
-*Hinweis:* Auch bei `Exact` + `StrictSameBackend` können verschiedene GPU-Generationen oder Treiberversionen minimale Floating-Point- oder Denoiser-Abweichungen erzeugen; die Voreinstellung stellt jedoch sicher, dass ohne ausdrückliche Freigabe keine unterschiedlichen Backends oder Blender-Versionen gemischt werden.
+*Note:* Even under `Exact` + `StrictSameBackend`, differing GPU architectures or driver versions may introduce minor floating-point or denoiser variations; strict defaults guarantee that different backends or Blender versions are never mixed implicitly.
 
-### 10.4 Lokaler Szenen-Cache auf jedem Node
-- **Content-Addressed Storage (kanonische Ablage):**
-  - **Einzelne `.blend`-Dateien (`SingleBlend`):** Werden im Cache unabhängig vom ursprünglichen Dateinamen unter dem kanonischen Pfad `<NodeCacheDir>/<ScenePackageSha256>/scene.blend` abgelegt. Beim Vorbereiten des Attempt-Arbeitsverzeichnisses stellt der Node die Datei unter ihrem ursprünglichen `SceneEntryRelativePath` bereit (`<AttemptWorkDir>/input/{originalSafeFileName}.blend` per Hardlink mit Fallback auf Kopie). Dadurch funktionieren zwei Jobs mit identischem Inhalt aber unterschiedlichen Dateinamen (z. B. `produkt.blend` und `variante.blend`) problemlos mit demselben Cache-Eintrag.
-  - **`.zip`-Archive (`ZipArchive`):** Werden verifiziert über `SafeZipExtractor` nach `<NodeCacheDir>/<ScenePackageSha256>/extracted/` entpackt; der Node löst `SceneEntryRelativePath` relativ zu diesem Verzeichnis auf (identische ZIP-Bytes enthalten stets identische interne Pfade).
-- **Download-Deduplizierung auf dem Node:** Bei `MaxConcurrentTasks > 1` nutzt der Node eine pro-Hash-Sperre, damit zwei Slots nicht parallel dasselbe Paket herunterladen.
-- **Read-Only + Attempt-Temp:** Das Cache-Verzeichnis wird nur gelesen; jeder Attempt erhält ein eigenes temporäres Arbeitsverzeichnis für Input-Link, Output, Preview und Logs, das nach dem Abschluss sofort gelöscht wird.
-- **LRU-Bereinigung:** Überschreitet der Cache `MaxCacheSizeGb` (z. B. 25 GB) oder fällt freier Speicher unter `MinFreeDiskSpaceGb`, werden die am längsten ungenutzten, aktuell nicht referenzierten Pakete entfernt.
+### 10.4 Local Scene Cache on Each Node
+
+- **Content-addressed canonical storage:**
+  - **Single `.blend` files (`SingleBlend`):** Stored canonically at `<NodeCacheDir>/<ScenePackageSha256>/scene.blend` regardless of original filename. When preparing an attempt workspace, the agent materializes `<AttemptWorkDir>/input/{originalSafeFileName}.blend`, allowing two jobs with identical bytes and different filenames (`product.blend` and `variant.blend`) to share one cache entry.
+  - **`.zip` archives (`ZipArchive`):** Verified and extracted via `SafeZipExtractor` into `<NodeCacheDir>/<ScenePackageSha256>/extracted/`; `SceneEntryRelativePath` resolves relative to that directory.
+- **Download deduplication:** Per-hash locking prevents concurrent slots (`MaxConcurrentTasks > 1`) from downloading the same package simultaneously.
+- **Read-only cache + isolated attempt temp:** Cache directories are read-only during rendering; each attempt gets a fresh temporary workdir deleted immediately on completion.
+- **LRU eviction:** Evicts least-recently-used unreferenced entries whenever cache size exceeds `MaxCacheSizeGb` or free disk drops below `MinFreeDiskSpaceGb`.
 
 ---
 
-## 11. Sicherheit, Dashboard und Betrieb
+## 11. Security, Dashboard, and Operations
 
-### Sicherheit
-1. **Dreigeteilte Authentifizierung:** Dashboard-Cookie (`DashboardCookie`), Client-API-Key (`X-Api-Key`, `ApiKeyOnly`), Node-Token (`X-Node-Token`, Präfix `rsn_...`, `NodeOnly`, gebunden an genau eine `NodeId`). Sofortiger Widerruf ohne Neustart.
-2. **HTTPS & Zertifikat-Pinning:** Im Produktivbetrieb ist `Security:RequireHttps = true` standardmäßig aktiv und für alle `/api/nodes/**`-Endpunkte verbindlich (unverschlüsselte Anfragen erhalten `426 Upgrade Required`; nur für lokale Entwicklung/Tests per `Security:RequireHttps = false` deaktivierbar). Der `NodeAgent` unterstützt reguläre CA-Zertifikate sowie optionales SHA-256-Zertifikat-Pinning (`TrustedCertificateThumbprint`) für einfache LAN-Setups.
-3. **Prozess-Isolation auf dem Node:** Windows-Nodes nutzen `ManagedBlenderProcess` (dediziertes eingeschränktes Konto, Restricted Token, zwingendes Windows Job Object, `--disable-autoexec`); Linux-Nodes nutzen einen unprivilegierten Systembenutzer mit `systemd`-Hardening und Prozessgruppen-Terminierung (`killpg`).
+### Security
+1. **Three-tier authentication:** Dashboard cookie (`DashboardCookie`), client API key (`X-Api-Key`, `ApiKeyOnly`), and node token (`X-Node-Token`, `rsn_` prefix, `NodeOnly`, bound to a single `NodeId`). Instant revocation without restart.
+2. **HTTPS & certificate pinning:** Production enforces `Security:RequireHttps = true` on all `/api/nodes/**` endpoints (`426 Upgrade Required` over plain HTTP; disableable only for local development/tests). `NodeAgent` supports standard CA certificates as well as optional SHA-256 certificate thumbprint pinning (`TrustedCertificateThumbprint`) for simple LAN setups.
+3. **Process isolation on nodes:** Windows nodes use `ManagedBlenderProcess` (optional dedicated restricted account, restricted access token, mandatory Windows Job Object, `--disable-autoexec`); Linux nodes run under an unprivileged user with `systemd` hardening and process-group termination.
 
-### Dashboard (`/nodes`) & Client-API
-- **Neue Seite `/nodes`:** Live-Ansicht (`Connectivity` und `SchedulingMode` getrennt sichtbar!), Blender-Profile, GPUs/Backends, Slots, laufender Job/Frame, Aktionen (**Drain**, **Resume**, **Disable**, **Token rotieren**, **Neuen Node anbinden**).
-- **Job-/Task-Ansicht:** Zeigt pro Attempt den ausführenden Node (`NodeNameSnapshot`) und das verwendete Backend.
-- **Client-API:** Neuer Endpunkt `GET /api/system/nodes` (mit `X-Api-Key`) sowie Node-Zusammenfassung in `GET /api/system/status`.
+### Dashboard (`/nodes`) & Client API
+- **`/nodes` page:** Live fleet view displaying `Connectivity` and `SchedulingMode` separately, Blender profiles, GPUs/backends, slot usage, active job/frame, and actions (**Drain**, **Resume**, **Disable**, **Revoke/Rotate Token**, **Add Node**).
+- **Job/Task view:** Displays the executing node (`NodeNameSnapshot`) and resolved backend per attempt.
+- **Client API:** `GET /api/system/nodes` (with `X-Api-Key`) and node counts in `GET /api/system/status`.
 
 ---
 
-## 12. Umsetzungsplan und verbindliche Abnahmekriterien
+## 12. Implementation Phases and Acceptance Test Matrix
 
-| Phase | Umfang | Kern-Liefergegenstände |
+| Phase | Scope | Core Deliverables |
 | :--- | :--- | :--- |
-| **Phase 1: Entkopplung, Datenmodell & Fenced Storage** | `RenderServer.Execution` extrahieren; Controller-Dienste von `InProcessRenderWorker` trennen (`ControllerBootstrapHostedService`, `IBlenderProfileCatalog`, `/health/ready`); `RenderNode`, `RenderValidationAttempt` & Lease-Felder migrieren (inkl. erzwungenem WAL-Backup); unveränderliches Szenen-Distributionspaket (`EnsureScenePackageAsync` für alle Job-Status); **Fenced Immutable Artifact Paths pro Upload** (`output/attempts/{attemptId}/{uploadId}/`); `LeaseExpirationWorker` (inkl. Endzustand bei erschöpftem Lease-Budget); Controller-Neustart-Recovery (inkl. ausstehender `Validating`-Jobs). | Bestehende 47 Tests bleiben grün; Migration + Backup + Fenced Storage + Controller-Only-Bootstrap sind vollständig getestet. |
-| **Phase 2: Node-API, Fenced Validation & Auth** | `NodeOnly`-Authentifizierung (`X-Node-Token`, Live-Widerruf); alle `/api/nodes/**`-Endpunkte (Register, Heartbeat, Claim, Scene-Pull, Fenced Frame-Push, Complete, Fenced Validation-Claim/Heartbeat/Complete); strikte Konsistenz-Policies (`Exact` + `StrictSameBackend` als Standard). | Vollständiger Jobablauf auf einem **Controller ohne lokales Blender** gegen simulierte HTTP-Nodes; alle Fencing-, Idempotenz- und Lease-Grenzwerte sind automatisiert abgesichert. |
-| **Phase 3: `RenderServer.NodeAgent`** | Eigenständiger Worker-Host (Windows Service & Linux `systemd`), sofortige Heartbeat-Schleife ab Claim, Client-Side Lease Guard (Selbstabschaltung bei Verbindungsverlust), lokaler SHA-256-Szenen-Cache mit LRU-Cleanup, Upload-Retry, sauberes Shutdown-Handling (`WasHostShutdown = true`). | E2E-Integrationstests mit **2 parallelen `NodeAgent`-Instanzen** gegen 1 Controller (inkl. echter Blender-Testszene). |
-| **Phase 4: Dashboard, HTTPS & Rollout** | Neue `/nodes`-Seite (getrennte Anzeige von `Connectivity` & `SchedulingMode`, Drain/Disable, Onboarding), Node-Anzeige in Job-/Task-Details, `GET /api/system/nodes`, LAN-HTTPS-Einrichtung & Service-Installationsskripte. | Praxistest über das LAN mit 2 physischen Rechnern (inkl. GPU-Rendering, Drain-Modus und Windows-Dienst). |
+| **Phase 1: Decoupling, Data Model & Fenced Storage** | Extract `RenderServer.Execution`; separate controller services from `InProcessRenderWorker` (`ControllerBootstrapHostedService`, `IBlenderProfileCatalog`, `/health/ready`); migrate `RenderNode`, `RenderValidationAttempt`, and lease fields (with mandatory WAL backup); immutable scene packages (`EnsureScenePackageAsync` across all job states); fenced upload-unique artifact paths (`output/attempts/{attemptId}/{uploadId}/`); `LeaseExpirationWorker`; controller-restart recovery. | Existing tests stay green; migration, WAL backup, fenced storage, and Controller-Only bootstrap verified by automated tests. |
+| **Phase 2: Node API, Fenced Validation & Auth** | `NodeOnly` authentication (`X-Node-Token`, live revocation); all `/api/nodes/**` routes; strict consistency defaults (`Exact` + `StrictSameBackend`). | Full job lifecycle on a **Controller without local Blender** against HTTP nodes; fencing, idempotency, and lease edge cases verified. |
+| **Phase 3: `RenderServer.NodeAgent`** | Standalone worker host (Windows Service & Linux `systemd`), immediate heartbeat loop, client-side lease guard & watchdog, canonical SHA-256 scene cache with LRU cleanup, upload retries, graceful host shutdown (`WasHostShutdown = true`). | End-to-end integration tests with **2 concurrent `NodeAgent` instances** against 1 controller (including real Blender CLI rendering). |
+| **Phase 4: Dashboard, HTTPS & Rollout** | `/nodes` management UI, node display in job/task details, `GET /api/system/nodes`, LAN HTTPS configuration & service templates. | Practical LAN test across multiple physical machines with GPU rendering, drain mode, and service hosting. |
 
-### Verbindliche Abnahmetest-Matrix (automatisierte Integrationstests)
+### Mandatory Acceptance Test Matrix (Automated Integration Tests)
 
-Folgende Szenarien müssen als dauerhafte Regressionstests grün laufen, bevor der Multi-Node-Betrieb freigegeben wird:
+All 19 scenarios are enforced as permanent automated regression tests:
 
-| Nr. | Testfall | Phase | Erwartetes Ergebnis |
+| # | Test Scenario | Phase | Expected Outcome |
 | :---: | :--- | :---: | :--- |
-| 1 | **Lease läuft während eines Frame-Uploads ab** | 1 / 2 | Alter Attempt erhält `409 Conflict`; weder DB noch Dateisystem übernehmen das alte Bild; neuer Attempt veröffentlicht sein eigenes Bild ungestört. |
-| 2 | **Zwei Nodes liefern unterschiedliche Bilder für denselben Frame** | 1 / 2 | Ausschließlich das Bild des autorisierten Attempts (`AttemptId` + `LeaseToken`) wird veröffentlicht und registriert; kein Überschreiben auf Dateisystemebene möglich. |
-| 3 | **Upload oder Complete erfolgreich, HTTP-Antwort geht verloren (Retry)** | 2 | Wiederholter Frame-Upload desselben Attempts (eigene `uploadId`) mit identischem `SHA-256` kollidiert nicht bei `File.Move`, liefert dieselbe `ArtifactId` (`200 OK`) und bereinigt die doppelte Datei; abweichender `SHA-256` liefert `409 Conflict`. Wiederholtes `complete` mit identischem Endstatus liefert ebenfalls `200 OK`. |
-| 4 | **Node fällt nach 1 Stunde Rendering aus (Lease-Mathematik)** | 1 / 2 | `LeaseExpiresAtUtc` wächst nicht kumulativ; die **Freigabe zur Neuvergabe** durch den Watchdog erfolgt bei Standardkonfiguration (`60 s` Lease + `15 s` Watchdog) innerhalb von **maximal 75 Sekunden** nach dem letzten Heartbeat (tatsächliche Übernahme danach abhängig von freien Nodes und deren Claim-Intervall). |
-| 5 | **Szenendownload dauert 5 Minuten (simuliert)** | 2 / 3 | Sofort nach dem Claim laufende Heartbeats halten den Lease durchgehend gültig; `RenderNode.LastHeartbeatAtUtc` bleibt aktuell. |
-| 6 | **Controller startet während laufendem Remote-Rendering oder Validating neu** | 1 / 2 | Lokale Attempts werden `Interrupted`; Remote-Attempts mit gültigem Lease bleiben `Running` und liefern ihre Frames nach Neustart normal ab; abgelaufene Remote-Attempts werden neu vergeben; hängende `Validating`-Jobs ohne aktiven Attempt werden wieder aufgenommen. |
-| 7 | **Benutzerabbruch während eines Netzwerkausfalls** | 2 / 3 | Job bleibt `Cancelling`/`Cancelled`; abgelaufene Remote-Attempts werden als `Cancelled` finalisiert und der abgebrochene Job wird **niemals** neu vergeben. |
-| 8 | **Zwei parallele Claims bei einem verfügbaren Task oder 1-Slot-Node** | 1 / 2 | Atomare SQLite-Transaktion vergibt den Task exakt einmal (`204 No Content` für den zweiten); paralleler Render-Claim + Validation-Claim auf einem 1-Slot-Node belegt maximal 1 Slot (`occupiedSlots < MaxConcurrentTasks`). |
-| 9 | **Controller vollständig ohne Blender-Installation** | 1 / 2 | Controller startet mit `/health/ready = 200`, akzeptiert Joberstellung über Remote-Profile, delegiert Validierung (mit `ValidationAttemptId` + `LeaseToken`) und führt den gesamten Job über Remote-Nodes bis zum ZIP-Download aus. |
-| 10 | **Node startet im Drain- oder Disabled-Modus neu** | 1 / 2 | Re-Registrierung setzt `Connectivity = Online`, behält `SchedulingMode = Draining` bzw. `Disabled` bei; es werden keine neuen Tasks vergeben. |
-| 11 | **Automatisches WAL-Backup vor der Multi-Node-Migration & `EnsureScenePackageAsync`** | 1 | Vor dem Ausführen neuer EF-Core-Migrationen wird eine `PRAGMA integrity_check`-geprüfte Sicherung inkl. uncheckpointeter WAL-Daten angelegt; bestehende v1-Jobs (`Draft`, `Validating`, `Queued`, `Running`, `Failed`, Einzel-`.blend` mit Originalnamen und entpacktes `.zip`) werden konsistent paketiert. |
-| 12 | **Zwei parallele `NodeAgent`-Instanzen + harter Node-Absturz + Szenen-Cache** | 3 | 10 Frames werden verteilt gerendert; jeder Node lädt das unveränderliche Paket genau einmal (SHA-256-Cache); harter Abbruch von Node 1 mitten im Chunk führt zur lückenlosen Übernahme der Rest-Frames durch Node 2; Node 1 beendet Blender bei anhaltendem Netzverlust (inkl. verzögerter Antworten, gemessen ab Sendezeitpunkt) selbstständig vor Lease-Ablauf. |
-| 13 | **Validierungs-Lease-Budget ausgeschöpft** | 1 / 2 | Nach `ValidationLeaseRecoveryCount >= MaxLeaseRecoveriesPerValidation` wechselt der Job mit klarer Fehlermeldung zurück auf `Draft` (nicht in ein nicht-wiederholbares `Failed`) und lässt sich regulär über `POST /api/jobs/{id}/enqueue` erneut validieren. |
-| 14 | **Speicherbereinigung während aktiver Frame-Veröffentlichung** | 1 / 2 | Ein zwischen `File.Move` und DB-Commit laufender Upload ist im `ActiveUploadRegistry` geschützt; ein gleichzeitig laufender `StorageCleanupWorker` löscht die Datei nicht, und der anschließende DB-Commit verweist auf eine vorhandene, gültige Datei. |
-| 15 | **Node-Absturz nach letztem Frame vor `complete` (auch bei ausgeschöpftem Budget)** | 1 / 2 | Sind alle erwarteten Frames des Tasks bereits `Valid` in SQLite registriert, markiert der Watchdog den Attempt als `Interrupted` und schließt den Task als `Completed` ab (kein unnötiges `Failed` oder Re-Rendering). |
-| 16 | **Identische `.blend`-Inhalte mit unterschiedlichen Dateinamen im Node-Cache** | 3 | Job A (`produkt.blend`) und Job B (`variante.blend`) mit identischem SHA-256 teilen denselben kanonischen Cache-Eintrag (`cache/<sha256>/scene.blend`) und rendern beide fehlerfrei mit ihrem jeweils erwarteten Dateinamen im Arbeitsverzeichnis. |
-| 17 | **Kein verfügbarer Node vor Validation-Claim (Wartezeitlimit & Abbruch in `Validating`)** | 1 / 2 | Geht der letzte passende Node vor dem Validation-Claim offline, wechselt der Job nach `MaxValidationQueueWaitSeconds` mit Diagnose zurück in `Draft`; alternativ beendet ein Benutzerabbruch im Status `Validating` den Job sauber als `Cancelled`. |
-| 18 | **Verbindungsabbruch nach erfolgreichem DB-Commit beim Frame-Upload** | 1 / 2 | Bricht das Schreiben der HTTP-Antwort nach erfolgreichem DB-Commit ab, löscht der Fehlerhandler die registrierte Datei nicht; bei unklarem Commit-Status prüft er vor dem Löschen nochmals SQLite. Das Artefakt bleibt vollständig erhalten und ein Retry liefert idempotent dieselbe `ArtifactId`. |
-| 19 | **Lease-Budget mit Maximum `1` und `3` sowie manueller Task-Retry** | 1 / 2 | Identische Anzahl zulässiger Wiederherstellungen für Rendering und Validierung (`Max = 1` → exakt `1` Recovery; `Max = 3` → exakt `3` Recoveries); ein manueller Task-Retry setzt sowohl `RetryCount` als auch `LeaseRecoveryCount` auf `0` zurück. |
+| 1 | **Lease expires during frame upload** | 1 / 2 | Stale attempt receives `409 Conflict`; neither DB nor disk adopts the stale image; newly authorized attempt publishes cleanly. |
+| 2 | **Two nodes submit different images for the same frame** | 1 / 2 | Only the authorized attempt (`AttemptId` + `LeaseToken`) is published and registered; filesystem overwrites are impossible. |
+| 3 | **Upload or complete succeeds, HTTP response is lost (retry)** | 2 | Retried frame upload from same attempt (fresh `uploadId`) with identical `SHA-256` avoids `File.Move` collision, returns the same `ArtifactId` (`200 OK`), and cleans up the duplicate; differing `SHA-256` returns `409 Conflict`. Retried `complete` with matching outcome returns `200 OK`. |
+| 4 | **Node fails after 1 hour of rendering (lease math)** | 1 / 2 | `LeaseExpiresAtUtc` never grows cumulatively; watchdog releases the task for reassignment within **≤ 75 seconds** of the last heartbeat under default settings (`60 s` lease + `15 s` watchdog). |
+| 5 | **Scene download takes 5 minutes (simulated)** | 2 / 3 | Immediate post-claim heartbeats keep the lease valid throughout and continuously refresh `RenderNode.LastHeartbeatAtUtc`. |
+| 6 | **Controller restarts during active remote rendering or validation** | 1 / 2 | Local attempts become `Interrupted`; remote attempts with valid leases remain `Running` and deliver frames after restart; expired remote attempts are reassigned; unclaimed `Validating` jobs resume. |
+| 7 | **User cancels during a network outage** | 2 / 3 | Job stays `Cancelling`/`Cancelled`; expired remote attempts finalize as `Cancelled` and the job is **never** reassigned. |
+| 8 | **Two concurrent claims for one task or on a 1-slot node** | 1 / 2 | Atomic SQLite transaction awards the task exactly once (`204 No Content` for the second); concurrent render + validation claims on a 1-slot node occupy at most 1 slot (`occupiedSlots < MaxConcurrentTasks`). |
+| 9 | **Controller running completely without Blender installed** | 1 / 2 | Controller starts with `/health/ready = 200`, accepts job creation via remote profiles, delegates fenced validation, and completes the entire job via remote nodes through ZIP download. |
+| 10 | **Node restarts while `Draining` or `Disabled`** | 1 / 2 | Re-registration sets `Connectivity = Online` while preserving `SchedulingMode = Draining` / `Disabled`; no new tasks are assigned. |
+| 11 | **Automatic WAL backup before migration & `EnsureScenePackageAsync`** | 1 | A `PRAGMA integrity_check`-verified backup including uncheckpointed WAL pages is created prior to pending EF Core migrations; legacy v1 jobs across all states (`Draft`, `Validating`, `Queued`, `Running`, `Failed`, single `.blend` with original filename, and extracted `.zip`) migrate consistently. |
+| 12 | **Two concurrent `NodeAgent` instances + hard node crash + scene cache** | 3 | Frames render distributed across both nodes; each node downloads the immutable package once (SHA-256 cache); killing Node 1 mid-chunk seamlessly hands remaining frames to Node 2; Node 1 self-terminates Blender strictly before lease expiry on sustained network loss. |
+| 13 | **Validation lease budget exhausted** | 1 / 2 | Once `ValidationLeaseRecoveryCount >= MaxLeaseRecoveriesPerValidation`, the job returns cleanly to `Draft` with diagnostics (not an unretryable `Failed`) and can be re-enqueued via `POST /api/jobs/{id}/enqueue`. |
+| 14 | **Retention cleanup runs during active frame publishing** | 1 / 2 | An in-flight upload between `File.Move` and DB commit is protected by `ActiveUploadRegistry`; concurrent `RetentionCleanupWorker` leaves the file untouched and DB commit references an intact file. |
+| 15 | **Node crashes after uploading final frame before `complete` (even with exhausted budget)** | 1 / 2 | When all expected frames are already registered as `Valid`, the watchdog marks the attempt `Interrupted` and completes the task as `Completed`. |
+| 16 | **Identical `.blend` contents with different filenames in node cache** | 3 | Job A (`product.blend`) and Job B (`variant.blend`) sharing the same SHA-256 reuse one canonical cache entry (`cache/<sha256>/scene.blend`) and both render cleanly with their expected filename in their isolated attempt workspaces. |
+| 17 | **No available node before validation claim (wait timeout & cancel in `Validating`)** | 1 / 2 | If the last matching node goes offline before validation claim, the job returns to `Draft` after `MaxValidationQueueWaitSeconds`; alternatively, user cancellation in `Validating` finalizes cleanly as `Cancelled`. |
+| 18 | **Connection drops after successful DB commit on frame upload** | 1 / 2 | Error handling never deletes committed files; on ambiguous commit outcome it re-checks SQLite before deleting. The artifact remains intact and retries idempotently return the same `ArtifactId`. |
+| 19 | **Lease budget parity (`Max = 1` and `Max = 3`) & manual task retry** | 1 / 2 | Identical recovery counts for rendering and validation (`Max = 1` → exactly `1` recovery; `Max = 3` → exactly `3` recoveries); manual task retry resets both `RetryCount` and `LeaseRecoveryCount` to `0`. |
