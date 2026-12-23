@@ -65,6 +65,20 @@
                     <option value="CPU">CPU</option>
                 </select>
             </div>
+            <div class="form-group">
+                <label>Multi-Node Backend-Richtlinie</label>
+                <select class="form-control" @bind="_backendConsistencyPolicy">
+                    <option value="StrictSameBackend">Einheitliches Backend auf allen Nodes (Standard)</option>
+                    <option value="AllowPerNodeBackend">Bestes Backend pro Node erlauben (z. B. HIP + CPU gemischt)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Blender-Versionsabgleich (Multi-Node)</label>
+                <select class="form-control" @bind="_versionMatchPolicy">
+                    <option value="Exact">Exakte Version (z. B. 5.3.1 = 5.3.1)</option>
+                    <option value="AllowPatchDifference">Patch-Unterschied erlauben (z. B. 5.3.1 &amp; 5.3.2)</option>
+                </select>
+            </div>
         </div>
 
         <div class="grid-4">
@@ -204,6 +218,8 @@ else
     private int _priority;
     private string _profileKey = string.Empty;
     private string _computeDevice = "Auto";
+    private string _backendConsistencyPolicy = "StrictSameBackend";
+    private string _versionMatchPolicy = "Exact";
     private int _frameStart = 1;
     private int _frameEnd = 1;
     private int _frameStep = 1;
@@ -270,7 +286,9 @@ else
                 _chunkSize,
                 _outputFormat,
                 _colorDepth,
-                overrides));
+                overrides,
+                _versionMatchPolicy,
+                _backendConsistencyPolicy));
         }
         catch (Exception ex)
         {

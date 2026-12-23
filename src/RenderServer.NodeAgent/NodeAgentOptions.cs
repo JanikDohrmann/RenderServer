@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Reflection;
 
 namespace RenderServer.NodeAgent;
 
@@ -29,5 +30,20 @@ public sealed class NodeAgentOptions
     public int MaxArchiveEntries { get; set; } = 20000;
     public long MaxExtractedBytes { get; set; } = 20L * 1024 * 1024 * 1024;
     public List<string> Tags { get; set; } = [];
-    public string AgentVersion { get; set; } = "1.0.0";
+    public string AgentVersion { get; set; } = ResolveDefaultAgentVersion();
+
+    private static string ResolveDefaultAgentVersion()
+    {
+        var infoVer = typeof(NodeAgentOptions).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+
+        if (!string.IsNullOrWhiteSpace(infoVer))
+        {
+            var plusIdx = infoVer.IndexOf('+');
+            return plusIdx > 0 ? infoVer[..plusIdx] : infoVer;
+        }
+
+        return typeof(NodeAgentOptions).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+    }
 }

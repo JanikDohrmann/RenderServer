@@ -163,6 +163,10 @@
                     <tr>
                         <td>
                             <strong>@node.Name</strong>
+                            @if (!string.IsNullOrWhiteSpace(node.AgentVersion))
+                            {
+                                <span class="muted mono" style="font-size:0.8rem; margin-left:6px;">v@(node.AgentVersion)</span>
+                            }
                             @if (!string.IsNullOrWhiteSpace(node.HostName))
                             {
                                 <div class="muted">@node.HostName · @node.OperatingSystem</div>

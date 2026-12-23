@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-23
+
+### Added
+
+- Exposed multi-node `BackendConsistencyPolicy` (`StrictSameBackend` vs. `AllowPerNodeBackend`, e.g. mixed HIP GPU + CPU rendering) and `BlenderVersionMatchPolicy` (`Exact` vs. `AllowPatchDifference`) selectors in `CreateJob.razor`.
+- Displayed each registered node's reported `AgentVersion` (`vX.Y.Z`) on `/nodes`.
+
+### Fixed
+
+- Resolved `NodeAgentOptions.AgentVersion` dynamically from assembly metadata instead of a hardcoded `"1.0.0"` string so `/nodes` accurately reflects each node's installed version.
+
 ## [1.2.1] - 2026-12-23
 
 ### Changed
@@ -114,7 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/JanikDohrmann/RenderServer/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.2...v1.1.0
