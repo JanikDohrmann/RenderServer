@@ -35,8 +35,14 @@
                 <input class="form-control" @bind="_name" placeholder="z. B. Produktshot_v03" />
             </div>
             <div class="form-group">
-                <label>Priorität (-100 bis +100)</label>
-                <input type="number" class="form-control" @bind="_priority" />
+                <label>Priorität (-100 bis +100, höher = zuerst)</label>
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    <input type="number" min="-100" max="100" class="form-control" style="width:100px;" @bind="_priority" />
+                    <button type="button" class="btn btn-sm @(_priority == -50 ? "btn-primary" : "")" @onclick="() => _priority = -50">Niedrig (-50)</button>
+                    <button type="button" class="btn btn-sm @(_priority == 0 ? "btn-primary" : "")" @onclick="() => _priority = 0">Normal (0)</button>
+                    <button type="button" class="btn btn-sm @(_priority == 50 ? "btn-primary" : "")" @onclick="() => _priority = 50">Hoch (+50)</button>
+                    <button type="button" class="btn btn-sm @(_priority == 100 ? "btn-primary" : "")" @onclick="() => _priority = 100">Dringend (+100)</button>
+                </div>
             </div>
             <div class="form-group">
                 <label>Blender-Profil</label>

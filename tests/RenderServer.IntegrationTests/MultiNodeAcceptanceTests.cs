@@ -3093,6 +3093,70 @@ public sealed class MultiNodeAcceptanceTests : IDisposable
         Assert.True(await coordinator.TryClaimLocalValidationAsync(jobId));
     }
 
+    [Fact]
+    public async Task JobPriority_CanBeSetOnCreateAndUpdatedWhileQueued_AndControlsClaimOrder()
+    {
+        using var factory = CreateControllerOnlyFactory(out _);
+        var (apiClient, nodeClient, nodeId) = await SetupApiAndNodeAsync(factory, "node-prio", "5.3.1", ["CPU"]);
+
+        // Create two jobs with explicit initial priorities: JobLow (0) first, JobMid (+20) second
+        var lowCreate = await apiClient.PostAsJsonAsync("/api/jobs", new CreateJobRequest(
+            "Job_Low_Initially", Priority: 0, "blender-5.3", "CPU", 1, 1, 1, 1, "PNG", 8));
+        lowCreate.EnsureSuccessStatusCode();
+        var jobLowId = (await lowCreate.Content.ReadFromJsonAsync<JobDetailDto>())!.Summary.Id;
+
+        var midCreate = await apiClient.PostAsJsonAsync("/api/jobs", new CreateJobRequest(
+            "Job_Mid_Initially", Priority: 20, "blender-5.3", "CPU", 1, 1, 1, 1, "PNG", 8));
+        midCreate.EnsureSuccessStatusCode();
+        var jobMidId = (await midCreate.Content.ReadFromJsonAsync<JobDetailDto>())!.Summary.Id;
+
+        // Upload & validate both jobs so both sit in Queued
+        foreach (var jid in new[] { jobLowId, jobMidId })
+        {
+            await UploadMinimalBlendAsync(apiClient, jid, "scene.blend");
+            var enq = await apiClient.PostAsJsonAsync($"/api/jobs/{jid}/enqueue", new EnqueueJobRequest());
+            Assert.Equal(HttpStatusCode.Accepted, enq.StatusCode);
+
+            var vcResp = await nodeClient.PostAsync($"/api/nodes/{nodeId}/validations/claim", null);
+            Assert.Equal(HttpStatusCode.OK, vcResp.StatusCode);
+            var vc = (await vcResp.Content.ReadFromJsonAsync<ClaimedRemoteValidationTaskDto>())!;
+            var completeVal = await nodeClient.PostAsJsonAsync(
+                $"/api/nodes/validations/{vc.ValidationAttemptId}/complete",
+                new CompleteRemoteValidationRequest(
+                    vc.LeaseToken, vc.ScenePackageSha256, true, false, false,
+                    "5.3.1", "CPU", null, """{"width":64,"height":64}""", 64, 64, [], null));
+            completeVal.EnsureSuccessStatusCode();
+        }
+
+        // Out-of-range priority MUST be rejected with 422
+        var invalidPrio = await apiClient.PutAsJsonAsync($"/api/jobs/{jobLowId}/priority", new UpdateJobPriorityRequest(999));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, invalidPrio.StatusCode);
+
+        // Now boost JobLow from 0 -> +80 while queued so it overtakes JobMid (+20)!
+        var boostResp = await apiClient.PutAsJsonAsync($"/api/jobs/{jobLowId}/priority", new UpdateJobPriorityRequest(80));
+        Assert.Equal(HttpStatusCode.OK, boostResp.StatusCode);
+        var boosted = (await boostResp.Content.ReadFromJsonAsync<JobDetailDto>())!;
+        Assert.Equal(80, boosted.Summary.Priority);
+
+        // Node MUST claim the boosted JobLow FIRST!
+        var firstClaimResp = await nodeClient.PostAsync($"/api/nodes/{nodeId}/tasks/claim", null);
+        Assert.Equal(HttpStatusCode.OK, firstClaimResp.StatusCode);
+        var firstClaim = (await firstClaimResp.Content.ReadFromJsonAsync<ClaimedRemoteRenderTaskDto>())!;
+        Assert.Equal(jobLowId, firstClaim.JobId);
+
+        // Complete JobLow -> subsequent priority update on Completed job MUST return 409 Conflict
+        var png = BuildValidCompletePng(64, 64, seed: 1);
+        var uploadResp = await UploadFrameHttpAsync(nodeClient, firstClaim.AttemptId, 1, firstClaim.LeaseToken, png);
+        uploadResp.EnsureSuccessStatusCode();
+        var doneResp = await nodeClient.PostAsJsonAsync(
+            $"/api/nodes/attempts/{firstClaim.AttemptId}/complete",
+            new CompleteRemoteAttemptRequest(firstClaim.LeaseToken, true, false, false, false, 0, null, null, null, null));
+        doneResp.EnsureSuccessStatusCode();
+
+        var completedPrioResp = await apiClient.PutAsJsonAsync($"/api/jobs/{jobLowId}/priority", new UpdateJobPriorityRequest(10));
+        Assert.Equal(HttpStatusCode.Conflict, completedPrioResp.StatusCode);
+    }
+
     // ---------- Helpers ----------
 
     private WebApplicationFactory<Program> CreateControllerOnlyFactory(

@@ -826,6 +826,61 @@ public sealed class JobService : IJobService
         return await GetJobDetailAsync(jobId, cancellationToken);
     }
 
+    public async Task<JobDetailDto> UpdateJobPriorityAsync(Guid jobId, int priority, CancellationToken cancellationToken = default)
+    {
+        if (priority is < -100 or > 100)
+        {
+            throw new DomainValidationException("Priorität muss zwischen -100 und +100 liegen.");
+        }
+
+        JobLiveEventDto? liveEvent = null;
+
+        using (await _lifecycleCoordinator.AcquireExclusiveLockAsync(cancellationToken))
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
+            var job = await db.Jobs.FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken)
+                ?? throw new DomainNotFoundException($"Job '{jobId}' wurde nicht gefunden.");
+
+            if (job.Status is RenderJobStatus.Completed or RenderJobStatus.Cancelled or RenderJobStatus.Cancelling)
+            {
+                throw new DomainConflictException($"Priorität kann im Status '{job.Status}' nicht mehr geändert werden.");
+            }
+
+            var oldPriority = job.Priority;
+            if (oldPriority != priority)
+            {
+                var now = DateTime.UtcNow;
+                job.Priority = priority;
+                var reason = $"Priorität geändert: {oldPriority} -> {priority}.";
+                db.Events.Add(new JobEvent
+                {
+                    Id = Guid.NewGuid(),
+                    JobId = job.Id,
+                    Status = job.Status,
+                    CreatedAtUtc = now,
+                    Reason = reason
+                });
+                await db.SaveChangesAsync(cancellationToken);
+
+                liveEvent = new JobLiveEventDto(
+                    LiveEventTypes.StatusChanged,
+                    job.Id,
+                    null,
+                    null,
+                    now,
+                    JobStatus: job.Status.ToString(),
+                    Message: reason);
+            }
+        }
+
+        if (liveEvent is not null)
+        {
+            await _progressReporter.PublishAsync(liveEvent, CancellationToken.None);
+        }
+
+        return await GetJobDetailAsync(jobId, cancellationToken);
+    }
+
     public async Task<JobDetailDto> RetryJobAsync(Guid jobId, RetryJobRequest? request = null, CancellationToken cancellationToken = default)
     {
         using (await _lifecycleCoordinator.AcquireExclusiveLockAsync(cancellationToken))

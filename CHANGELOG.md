@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **Live Queue Prioritization (`Create` & `Update`):**
+  - Added `PUT /api/jobs/{id}/priority` (`UpdateJobPriorityRequest`, `-100` to `+100`) and `IJobService.UpdateJobPriorityAsync` with audit `JobEvent` logging and live `StatusChanged` broadcast for jobs in `Draft`, `Uploading`, `Validating`, `Queued`, `Running`, or `Failed` states.
+  - Added quick priority presets (`Niedrig -50`, `Normal 0`, `Hoch +50`, `Dringend +100`) to `CreateJob.razor`, inline queue reordering controls (`⬆` Move to Top, `+10`/`-10`, preset dropdown) and color-coded priority badges to `Home.razor`, and an inline priority editor bar to `JobDetail.razor`.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added
@@ -100,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/JanikDohrmann/RenderServer/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...v1.0.1

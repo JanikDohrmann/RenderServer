@@ -245,6 +245,22 @@ public static class ApiEndpoints
         .Produces<JobDetailDto>(StatusCodes.Status200OK)
         .ProducesProblem(StatusCodes.Status409Conflict);
 
+        jobs.MapPut("/{id:guid}/priority", async (
+            Guid id,
+            [FromBody] UpdateJobPriorityRequest request,
+            IJobService jobService,
+            CancellationToken ct) =>
+        {
+            var detail = await jobService.UpdateJobPriorityAsync(id, request.Priority, ct);
+            return Results.Ok(detail);
+        })
+        .WithSummary("Priorität eines Auftrags (-100 bis +100) aktualisieren")
+        .WithDescription("Ändert die Priorität eines Auftrags in den Zuständen Draft, Uploading, Validating, Queued, Running oder Failed. Höhere Werte werden in der Warteschlange zuerst verarbeitet.")
+        .Produces<JobDetailDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
+
         jobs.MapPost("/{id:guid}/retry", async (
             Guid id,
             [FromBody] RetryJobRequest? request,

@@ -21,7 +21,7 @@
 
 @{
     var active = _jobs.Where(j => j.Status is "Running" or "Cancelling").ToList();
-    var queued = _jobs.Where(j => j.Status is "Queued" or "Validating").OrderByDescending(j => j.Priority).ThenBy(j => j.QueuedAtUtc).ToList();
+    var queued = _jobs.Where(j => j.Status is "Queued" or "Validating").OrderByDescending(j => j.Priority).ThenBy(j => j.QueuedAtUtc ?? j.CreatedAtUtc).ToList();
     var history = _jobs.Where(j => j.Status is "Completed" or "Failed" or "Cancelled" or "Draft" or "Uploading").ToList();
 }
 
@@ -38,6 +38,7 @@
                     <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
                         <a href="/jobs/@job.Id"><strong>@job.Name</strong></a>
                         <span class="badge @GetBadgeClass(job.Status)">@job.Status</span>
+                        <span class="badge @GetPriorityBadgeClass(job.Priority)" title="Auftragspriorität (-100 bis +100)">@FormatPriorityLabel(job.Priority)</span>
                         <span class="muted">@job.BlenderProfileKey (@(job.ResolvedBackend ?? job.ComputeDevice))</span>
                         @if (activeAttempts.Count > 0)
                         {
@@ -55,6 +56,8 @@
                         }
                         @if (job.Status == "Running")
                         {
+                            <button class="btn btn-sm" title="Priorität für verbleibende Chunks senken" @onclick="() => AdjustPriorityAsync(job, -10)">-10</button>
+                            <button class="btn btn-sm" title="Priorität für verbleibende Chunks erhöhen" @onclick="() => AdjustPriorityAsync(job, +10)">+10</button>
                             <button class="btn btn-danger btn-sm" @onclick="() => CancelJobAsync(job.Id)">Abbrechen</button>
                         }
                     </div>
@@ -130,14 +133,31 @@
                     <tr>
                         <td><a href="/jobs/@job.Id"><strong>@job.Name</strong></a></td>
                         <td><span class="badge @GetBadgeClass(job.Status)">@job.Status</span></td>
-                        <td>@job.Priority</td>
+                        <td>
+                            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+                                <span class="badge @GetPriorityBadgeClass(job.Priority)">@FormatPriorityLabel(job.Priority)</span>
+                                <button class="btn btn-sm" title="Ganz nach oben in der Warteschlange" @onclick="() => MoveToTopAsync(job, queued)">⬆</button>
+                                <button class="btn btn-sm" title="Priorität +10" @onclick="() => AdjustPriorityAsync(job, +10)">+10</button>
+                                <button class="btn btn-sm" title="Priorität -10" @onclick="() => AdjustPriorityAsync(job, -10)">-10</button>
+                                <select class="form-control" style="width:128px; padding:3px 6px; font-size:0.8rem;" value="@job.Priority" @onchange="e => OnPriorityPresetChangedAsync(job.Id, e)">
+                                    @if (job.Priority is not (-50 or 0 or 50 or 100))
+                                    {
+                                        <option value="@job.Priority">Benutzer (@job.Priority)</option>
+                                    }
+                                    <option value="100">Dringend (100)</option>
+                                    <option value="50">Hoch (50)</option>
+                                    <option value="0">Normal (0)</option>
+                                    <option value="-50">Niedrig (-50)</option>
+                                </select>
+                            </div>
+                        </td>
                         <td class="mono">@job.FrameStart..@job.FrameEnd (Step @job.FrameStep, @job.TotalFrames Frames)</td>
                         <td>@job.BlenderProfileKey / @(job.ResolvedBackend ?? job.ComputeDevice)</td>
                         <td>@job.OutputFormat (@job.ColorDepth-bit)</td>
                         <td>
                             <div class="row-actions">
                                 <a class="btn btn-sm" href="/jobs/@job.Id">Details</a>
-                                @if (job.Status == "Queued")
+                                @if (job.Status is "Queued" or "Validating")
                                 {
                                     <button class="btn btn-danger btn-sm" @onclick="() => CancelJobAsync(job.Id)">Abbrechen</button>
                                 }
@@ -348,6 +368,59 @@
             _error = ex.Message;
         }
     }
+
+    private async Task AdjustPriorityAsync(JobSummaryDto job, int delta)
+    {
+        var next = Math.Clamp(job.Priority + delta, -100, 100);
+        await SetPriorityAsync(job.Id, next);
+    }
+
+    private async Task MoveToTopAsync(JobSummaryDto job, List<JobSummaryDto> queued)
+    {
+        var maxOther = queued.Where(q => q.Id != job.Id).Select(q => q.Priority).DefaultIfEmpty(0).Max();
+        var next = Math.Clamp(Math.Max(job.Priority, maxOther + 10), -100, 100);
+        await SetPriorityAsync(job.Id, next);
+    }
+
+    private async Task OnPriorityPresetChangedAsync(Guid jobId, ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), CultureInfo.InvariantCulture, out var parsed))
+        {
+            await SetPriorityAsync(jobId, Math.Clamp(parsed, -100, 100));
+        }
+    }
+
+    private async Task SetPriorityAsync(Guid jobId, int priority)
+    {
+        try
+        {
+            _error = null;
+            await JobService.UpdateJobPriorityAsync(jobId, priority);
+            await LoadJobsAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private static string GetPriorityBadgeClass(int priority) => priority switch
+    {
+        >= 50 => "badge-failed",
+        > 0 => "badge-running",
+        < 0 => "badge-cancelled",
+        _ => "badge-draft"
+    };
+
+    private static string FormatPriorityLabel(int priority) => priority switch
+    {
+        >= 100 => $"Dringend ({priority})",
+        >= 50 => $"Hoch (+{priority})",
+        > 0 => $"Prio +{priority}",
+        0 => "Normal (0)",
+        <= -50 => $"Niedrig ({priority})",
+        _ => $"Prio {priority}"
+    };
 
     public async ValueTask DisposeAsync()
     {

@@ -336,6 +336,7 @@ public interface IJobService
     Task<PagedResult<JobSummaryDto>> GetJobsAsync(string? status = null, string? search = null, int page = 1, int pageSize = 25, CancellationToken cancellationToken = default);
     Task<JobDetailDto> GetJobDetailAsync(Guid jobId, CancellationToken cancellationToken = default);
     Task<JobDetailDto> CancelJobAsync(Guid jobId, string? reason = null, CancellationToken cancellationToken = default);
+    Task<JobDetailDto> UpdateJobPriorityAsync(Guid jobId, int priority, CancellationToken cancellationToken = default);
     Task<JobDetailDto> RetryJobAsync(Guid jobId, RetryJobRequest? request = null, CancellationToken cancellationToken = default);
     Task DeleteJobAsync(Guid jobId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<JobArtifactDto>> GetArtifactsAsync(Guid jobId, CancellationToken cancellationToken = default);

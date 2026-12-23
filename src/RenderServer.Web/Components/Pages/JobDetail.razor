@@ -19,6 +19,7 @@ else
     var activeAttempts = s.ActiveAttempts ?? [];
     var displayPct = ComputeLiveJobProgress(s, activeAttempts);
     var canRetryFailedTasks = s.Status is "Failed" or "Running" or "Queued" && _job.Tasks.Any(t => t.Status == "Failed");
+    var canEditPriority = s.Status is "Draft" or "Uploading" or "Validating" or "Queued" or "Running" or "Failed";
 
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px;">
         <div>
@@ -27,7 +28,8 @@ else
         </div>
         <div class="row-actions">
             <span class="badge @GetBadgeClass(s.Status)">@s.Status</span>
-            @if (s.Status is "Queued" or "Running")
+            <span class="badge @GetPriorityBadgeClass(s.Priority)">@FormatPriorityLabel(s.Priority)</span>
+            @if (s.Status is "Validating" or "Queued" or "Running")
             {
                 <button class="btn btn-danger btn-sm" @onclick="CancelAsync">Abbrechen</button>
             }
@@ -78,6 +80,28 @@ else
     {
         <div class="alert alert-warn">
             <strong>Teilergebnisse:</strong> Es liegen @_job.Artifacts.Count von @s.TotalFrames angeforderten Frames vor.
+        </div>
+    }
+
+    @if (canEditPriority)
+    {
+        <div class="card" style="padding:12px 16px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <strong>Warteschlangen-Priorität:</strong>
+                    <button class="btn btn-sm" @onclick="() => SavePriorityAsync(Math.Clamp(_editPriority - 10, -100, 100))">-10</button>
+                    <input type="number" min="-100" max="100" class="form-control mono" style="width:88px;" @bind="_editPriority" />
+                    <button class="btn btn-sm" @onclick="() => SavePriorityAsync(Math.Clamp(_editPriority + 10, -100, 100))">+10</button>
+                    <button class="btn btn-primary btn-sm" @onclick="() => SavePriorityAsync(_editPriority)">Übernehmen</button>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span class="muted">Schnellwahl:</span>
+                    <button class="btn btn-sm @(s.Priority == -50 ? "btn-primary" : "")" @onclick="() => SavePriorityAsync(-50)">Niedrig (-50)</button>
+                    <button class="btn btn-sm @(s.Priority == 0 ? "btn-primary" : "")" @onclick="() => SavePriorityAsync(0)">Normal (0)</button>
+                    <button class="btn btn-sm @(s.Priority == 50 ? "btn-primary" : "")" @onclick="() => SavePriorityAsync(50)">Hoch (+50)</button>
+                    <button class="btn btn-sm @(s.Priority == 100 ? "btn-primary" : "")" @onclick="() => SavePriorityAsync(100)">Dringend (+100)</button>
+                </div>
+            </div>
         </div>
     }
 
@@ -352,6 +376,7 @@ else
 
     private JobDetailDto? _job;
     private string? _error;
+    private int _editPriority;
     private readonly Dictionary<Guid, LiveAttemptState> _liveAttempts = new();
     private readonly List<string> _logLines = [];
     private string _logFilter = "all";
@@ -372,6 +397,10 @@ else
         {
             _error = null;
             _job = await JobService.GetJobDetailAsync(Id);
+            if (_job is not null)
+            {
+                _editPriority = _job.Summary.Priority;
+            }
             if (_job?.Summary.ActiveAttempts is { } attempts)
             {
                 var valid = new HashSet<Guid>();
@@ -430,6 +459,39 @@ else
 
     private static string FormatCssPercent(double pct)
         => $"{Math.Clamp(pct, 0.0, 100.0).ToString("0.#", CultureInfo.InvariantCulture)}%";
+
+    private async Task SavePriorityAsync(int priority)
+    {
+        try
+        {
+            _error = null;
+            var clamped = Math.Clamp(priority, -100, 100);
+            _job = await JobService.UpdateJobPriorityAsync(Id, clamped);
+            _editPriority = _job.Summary.Priority;
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private static string GetPriorityBadgeClass(int priority) => priority switch
+    {
+        >= 50 => "badge-failed",
+        > 0 => "badge-running",
+        < 0 => "badge-cancelled",
+        _ => "badge-draft"
+    };
+
+    private static string FormatPriorityLabel(int priority) => priority switch
+    {
+        >= 100 => $"Dringend ({priority})",
+        >= 50 => $"Hoch (+{priority})",
+        > 0 => $"Prio +{priority}",
+        0 => "Normal (0)",
+        <= -50 => $"Niedrig ({priority})",
+        _ => $"Prio {priority}"
+    };
 
     private async Task LoadLogsAsync()
     {

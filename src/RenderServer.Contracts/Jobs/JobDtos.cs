@@ -24,6 +24,8 @@ public sealed record CreateJobRequest(
 
 public sealed record EnqueueJobRequest(string? EntryBlend = null);
 
+public sealed record UpdateJobPriorityRequest(int Priority);
+
 public sealed record RetryJobRequest(IReadOnlyList<Guid>? TaskIds = null);
 
 public sealed record UploadSceneResponse(
