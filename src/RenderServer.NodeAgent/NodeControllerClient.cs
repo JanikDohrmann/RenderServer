@@ -93,14 +93,34 @@ public sealed class NodeControllerClient(HttpClient httpClient)
         return (body, sentTimestamp);
     }
 
-    public async Task DownloadScenePackageAsync(Guid jobId, string destinationFilePath, CancellationToken ct)
+    public async Task DownloadScenePackageAsync(
+        Guid jobId,
+        string destinationFilePath,
+        CancellationToken ct,
+        Action<long, long?>? onProgress = null)
     {
         using var resp = await httpClient.GetAsync($"/api/nodes/jobs/{jobId}/scene", HttpCompletionOption.ResponseHeadersRead, ct);
         resp.EnsureSuccessStatusCode();
 
+        var totalBytes = resp.Content.Headers.ContentLength;
         await using var src = await resp.Content.ReadAsStreamAsync(ct);
-        await using var dst = new FileStream(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-        await src.CopyToAsync(dst, ct);
+        await using var dst = new FileStream(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 262144, useAsync: true);
+
+        if (onProgress is null)
+        {
+            await src.CopyToAsync(dst, 262144, ct);
+            return;
+        }
+
+        var buffer = new byte[262144];
+        long totalRead = 0;
+        int read;
+        while ((read = await src.ReadAsync(buffer, ct)) > 0)
+        {
+            await dst.WriteAsync(buffer.AsMemory(0, read), ct);
+            totalRead += read;
+            onProgress(totalRead, totalBytes);
+        }
     }
 
     public async Task<UploadFrameResponse> UploadFrameAsync(
@@ -112,9 +132,24 @@ public sealed class NodeControllerClient(HttpClient httpClient)
         CancellationToken ct)
     {
         string sha256;
-        await using (var hashFs = new FileStream(frameFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true))
+        const int hashBufferSize = 1024 * 1024;
+        await using (var hashFs = new FileStream(
+            frameFilePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            hashBufferSize,
+            FileOptions.SequentialScan | FileOptions.Asynchronous))
         {
-            sha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(hashFs, ct));
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buf = new byte[hashBufferSize];
+            int n;
+            while ((n = await hashFs.ReadAsync(buf, ct)) > 0)
+            {
+                hasher.AppendData(buf, 0, n);
+            }
+
+            sha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
         }
 
         using var form = new MultipartFormDataContent();

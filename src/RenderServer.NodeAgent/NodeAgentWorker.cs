@@ -18,12 +18,12 @@ namespace RenderServer.NodeAgent;
 /// Captures progress & log lines emitted by IRenderExecutor on the NodeAgent so they are batched into
 /// the active attempt's heartbeat payloads.
 /// </summary>
-public sealed class NodeAttemptProgressCollector : IRenderProgressReporter
+public sealed class NodeAttemptProgressCollector(ILogger<NodeAttemptProgressCollector>? logger = null) : IRenderProgressReporter
 {
     private readonly ConcurrentDictionary<Guid, AttemptTelemetryBuffer> _buffers = new();
 
-    public AttemptTelemetryBuffer GetOrCreate(Guid attemptId) =>
-        _buffers.GetOrAdd(attemptId, _ => new AttemptTelemetryBuffer());
+    public AttemptTelemetryBuffer GetOrCreate(Guid attemptId, string? jobLabel = null) =>
+        _buffers.GetOrAdd(attemptId, _ => new AttemptTelemetryBuffer(jobLabel));
 
     public void Remove(Guid attemptId) => _buffers.TryRemove(attemptId, out _);
 
@@ -31,6 +31,7 @@ public sealed class NodeAttemptProgressCollector : IRenderProgressReporter
     {
         if (liveEvent.AttemptId.HasValue && _buffers.TryGetValue(liveEvent.AttemptId.Value, out var buf))
         {
+            var frameChanged = liveEvent.FrameNumber.HasValue && liveEvent.FrameNumber != buf.CurrentFrame;
             if (liveEvent.FrameNumber.HasValue)
             {
                 buf.CurrentFrame = liveEvent.FrameNumber;
@@ -49,6 +50,23 @@ public sealed class NodeAttemptProgressCollector : IRenderProgressReporter
             if (!string.IsNullOrWhiteSpace(liveEvent.LogLine))
             {
                 buf.EnqueueLogLine(liveEvent.LogLine);
+            }
+
+            if (logger is not null &&
+                liveEvent.EventType == LiveEventTypes.Progress &&
+                buf.CurrentFrame.HasValue &&
+                buf.CurrentSample.HasValue &&
+                buf.TotalSamples is > 0 &&
+                buf.ShouldLogConsoleProgress(frameChanged, buf.CurrentSample.Value >= buf.TotalSamples.Value))
+            {
+                var pct = Math.Clamp(buf.CurrentSample.Value * 100.0 / buf.TotalSamples.Value, 0.0, 100.0);
+                logger.LogInformation(
+                    "[Render] {Job} | Frame {Frame} | Sample {Sample}/{Total} ({Pct:0.0} %)",
+                    buf.JobLabel ?? liveEvent.JobId.ToString("N")[..8],
+                    buf.CurrentFrame.Value,
+                    buf.CurrentSample.Value,
+                    buf.TotalSamples.Value,
+                    pct);
             }
         }
 
@@ -71,17 +89,44 @@ public sealed class NodeAttemptProgressCollector : IRenderProgressReporter
     public void RecordFrameDuration(Guid jobId, double seconds) { }
     public void ClearJobMetrics(Guid jobId) { }
 
-    public sealed class AttemptTelemetryBuffer
+    public sealed class AttemptTelemetryBuffer(string? jobLabel = null)
     {
         private readonly ConcurrentQueue<string> _logLines = new();
         private readonly Lock _stateLock = new();
         private int? _currentFrame;
         private int? _currentSample;
         private int? _totalSamples;
+        private long _lastConsoleLogTs;
+        private int? _lastLoggedSample;
+        private int? _lastLoggedFrame;
 
+        public string? JobLabel { get; } = jobLabel;
         public int? CurrentFrame { get { lock (_stateLock) return _currentFrame; } set { lock (_stateLock) _currentFrame = value; } }
         public int? CurrentSample { get { lock (_stateLock) return _currentSample; } set { lock (_stateLock) _currentSample = value; } }
         public int? TotalSamples { get { lock (_stateLock) return _totalSamples; } set { lock (_stateLock) _totalSamples = value; } }
+
+        public bool ShouldLogConsoleProgress(bool frameChanged, bool isFinalSample)
+        {
+            lock (_stateLock)
+            {
+                if (_currentFrame == _lastLoggedFrame && _currentSample == _lastLoggedSample)
+                {
+                    return false;
+                }
+
+                var nowTs = Stopwatch.GetTimestamp();
+                var elapsed = _lastConsoleLogTs == 0 ? TimeSpan.MaxValue : Stopwatch.GetElapsedTime(_lastConsoleLogTs, nowTs);
+                if (frameChanged || isFinalSample || elapsed >= TimeSpan.FromSeconds(5))
+                {
+                    _lastConsoleLogTs = nowTs;
+                    _lastLoggedFrame = _currentFrame;
+                    _lastLoggedSample = _currentSample;
+                    return true;
+                }
+
+                return false;
+            }
+        }
 
         public void EnqueueLogLine(string line)
         {
@@ -210,13 +255,24 @@ public sealed class NodeAgentWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        Directory.CreateDirectory(Path.GetFullPath(_options.WorkDirectory));
+        var fullWorkDir = Path.GetFullPath(_options.WorkDirectory);
+        var fullCacheDir = Path.GetFullPath(_options.CacheDirectory);
+        Directory.CreateDirectory(fullWorkDir);
+
+        logger.LogInformation(
+            "Starte RenderServer.NodeAgent '{NodeName}' (Controller={Url}, Slots={Slots}, Cache={Cache}, Work={Work}).",
+            _options.NodeName,
+            _options.ControllerBaseUrl,
+            Math.Clamp(_options.MaxConcurrentTasks, 1, 16),
+            fullCacheDir,
+            fullWorkDir);
 
         RegisterNodeResponse? registration = null;
         while (registration is null && !stoppingToken.IsCancellationRequested)
         {
             try
             {
+                logger.LogInformation("Prüfe lokale Blender-Profile und registriere Node am Controller...");
                 registration = await RegisterWithControllerAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -256,6 +312,27 @@ public sealed class NodeAgentWorker(
     public async Task<RegisterNodeResponse> RegisterWithControllerAsync(CancellationToken ct)
     {
         var profiles = await profileResolver.GetProfilesAsync(forceRefresh: true, ct);
+        foreach (var p in profiles)
+        {
+            if (p.IsAvailable)
+            {
+                logger.LogInformation(
+                    "[Blender] Profil '{Key}' verfügbar: Version {Ver} | Backends: [{Backends}] | Pfad: {Path}",
+                    p.Key,
+                    p.DetectedVersion,
+                    string.Join(", ", p.AvailableBackends),
+                    p.ExecutablePath);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "[Blender] Profil '{Key}' NICHT verfügbar ({Path}): {Err}",
+                    p.Key,
+                    p.ExecutablePath,
+                    p.ErrorMessage);
+            }
+        }
+
         var capProfiles = profiles
             .Where(p => p.IsAvailable && !string.IsNullOrWhiteSpace(p.DetectedVersion))
             .Select(p => new NodeProfileCapabilityDto(
@@ -286,6 +363,7 @@ public sealed class NodeAgentWorker(
     private async Task RunIdleHeartbeatLoopAsync(Guid nodeId, int heartbeatIntervalSeconds, CancellationToken stoppingToken)
     {
         var currentIntervalSeconds = Math.Max(1, heartbeatIntervalSeconds);
+        string? lastMode = null;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -295,6 +373,17 @@ public sealed class NodeAgentWorker(
                 if (resp.HeartbeatIntervalSeconds is > 0)
                 {
                     currentIntervalSeconds = resp.HeartbeatIntervalSeconds.Value;
+                }
+
+                if (!string.IsNullOrWhiteSpace(resp.SchedulingMode) &&
+                    !string.Equals(lastMode, resp.SchedulingMode, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (lastMode is not null)
+                    {
+                        logger.LogInformation("[Controller] Scheduling-Modus geändert: {Old} -> {New}", lastMode, resp.SchedulingMode);
+                    }
+
+                    lastMode = resp.SchedulingMode;
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -311,19 +400,27 @@ public sealed class NodeAgentWorker(
     private async Task RunSlotLoopAsync(int slotId, RegisterNodeResponse reg, CancellationToken stoppingToken)
     {
         var pollDelay = TimeSpan.FromMilliseconds(Math.Max(100, _options.PollIntervalMilliseconds));
+        var announcedWaiting = false;
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                if (!announcedWaiting)
+                {
+                    logger.LogInformation("[Slot #{Slot}] Bereit – warte auf Validierungs- oder Renderaufträge...", slotId);
+                    announcedWaiting = true;
+                }
+
                 // 1. Check for pending remote validation tasks first (fast & unlocks queued render tasks)
                 var (valTask, valSentTs) = await client.ClaimValidationTaskAsync(reg.NodeId, stoppingToken);
                 if (valTask is not null)
                 {
+                    announcedWaiting = false;
                     Interlocked.Increment(ref _activeSlots);
                     try
                     {
-                        await ExecuteValidationTaskAsync(reg, valTask, valSentTs, stoppingToken);
+                        await ExecuteValidationTaskAsync(slotId, reg, valTask, valSentTs, stoppingToken);
                     }
                     finally
                     {
@@ -337,10 +434,11 @@ public sealed class NodeAgentWorker(
                 var (renderTask, renderSentTs) = await client.ClaimRenderTaskAsync(reg.NodeId, stoppingToken);
                 if (renderTask is not null)
                 {
+                    announcedWaiting = false;
                     Interlocked.Increment(ref _activeSlots);
                     try
                     {
-                        await ExecuteRenderTaskAsync(reg, renderTask, renderSentTs, stoppingToken);
+                        await ExecuteRenderTaskAsync(slotId, reg, renderTask, renderSentTs, stoppingToken);
                     }
                     finally
                     {
@@ -371,11 +469,17 @@ public sealed class NodeAgentWorker(
     }
 
     private async Task ExecuteValidationTaskAsync(
+        int slotId,
         RegisterNodeResponse reg,
         ClaimedRemoteValidationTaskDto task,
         long claimSentTimestamp,
         CancellationToken stoppingToken)
     {
+        var taskSw = Stopwatch.StartNew();
+        logger.LogInformation(
+            "[Slot #{Slot}] Validierungsauftrag übernommen: Job {JobId} | Profil={Profile} | Gerät={Device} | Format={Format} ({Depth}-bit) | Lease={Lease}s",
+            slotId, task.JobId, task.BlenderProfileKey, task.ComputeDevice, task.OutputFormat, task.ColorDepth, task.LeaseDurationSeconds);
+
         var effectiveSafetyMargin = task.SelfFenceSafetyMarginSeconds ?? reg.SelfFenceSafetyMarginSeconds;
         var effectiveHeartbeatInterval = task.HeartbeatIntervalSeconds ?? reg.HeartbeatIntervalSeconds;
         var leaseGuard = new ClientSideLeaseGuard(claimSentTimestamp, task.LeaseDurationSeconds, effectiveSafetyMargin);
@@ -445,7 +549,7 @@ public sealed class NodeAgentWorker(
                 task.ScenePackageSha256,
                 task.SceneEntryRelativePath,
                 workDir,
-                (destFile, ct) => client.DownloadScenePackageAsync(task.JobId, destFile, ct),
+                (destFile, ct) => DownloadSceneWithProgressLogAsync(slotId, task.JobId, destFile, ct),
                 combinedWorkCts.Token);
 
             RenderOverridesDto? overrides = null;
@@ -454,6 +558,7 @@ public sealed class NodeAgentWorker(
                 overrides = JsonSerializer.Deserialize<RenderOverridesDto>(task.RequestedOverridesJson);
             }
 
+            logger.LogInformation("[Slot #{Slot}] Starte Blender-Szenenprüfung ({Profile}, {Scene})...", slotId, profile.DetectedVersion ?? profile.Key, Path.GetFileName(materialized.SceneFileAbsolutePath));
             var validation = await executor.ValidateSceneAsync(
                 new BlenderValidationRequest(
                     task.JobId,
@@ -469,6 +574,19 @@ public sealed class NodeAgentWorker(
             if (leaseLostCts.IsCancellationRequested)
             {
                 return;
+            }
+
+            if (validation.IsValid)
+            {
+                logger.LogInformation(
+                    "[Slot #{Slot}] Validierung erfolgreich in {Sec:F1} s (Blender={Ver}, Backend={Backend}, Auflösung={W}x{H}). Sende Ergebnis an Controller...",
+                    slotId, taskSw.Elapsed.TotalSeconds, validation.DetectedVersion ?? profile.DetectedVersion, validation.ResolvedBackend, validation.SceneWidth, validation.SceneHeight);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "[Slot #{Slot}] Validierung fehlgeschlagen nach {Sec:F1} s: {Err}",
+                    slotId, taskSw.Elapsed.TotalSeconds, validation.ErrorMessage);
             }
 
             await CompleteValidationWithRetryAsync(
@@ -541,11 +659,18 @@ public sealed class NodeAgentWorker(
     }
 
     private async Task ExecuteRenderTaskAsync(
+        int slotId,
         RegisterNodeResponse reg,
         ClaimedRemoteRenderTaskDto task,
         long claimSentTimestamp,
         CancellationToken stoppingToken)
     {
+        var taskSw = Stopwatch.StartNew();
+        var frameListText = string.Join(", ", task.PendingFrames);
+        logger.LogInformation(
+            "[Slot #{Slot}] Render-Task übernommen: '{JobName}' | Frames [{Frames}] | Profil={Profile} | Format={Format} ({Depth}-bit) | Lease={Lease}s",
+            slotId, task.JobName, frameListText, task.BlenderProfileKey, task.OutputFormat, task.ColorDepth, task.LeaseDurationSeconds);
+
         var effectiveSafetyMargin = task.SelfFenceSafetyMarginSeconds ?? reg.SelfFenceSafetyMarginSeconds;
         var effectiveHeartbeatInterval = task.HeartbeatIntervalSeconds ?? reg.HeartbeatIntervalSeconds;
         var leaseGuard = new ClientSideLeaseGuard(claimSentTimestamp, task.LeaseDurationSeconds, effectiveSafetyMargin);
@@ -577,7 +702,7 @@ public sealed class NodeAgentWorker(
         var workDir = Path.Combine(Path.GetFullPath(_options.WorkDirectory), "att_" + task.AttemptId.ToString("N"));
         Directory.CreateDirectory(workDir);
         var logFilePath = Path.Combine(workDir, "attempt.log");
-        progressCollector.GetOrCreate(task.AttemptId);
+        progressCollector.GetOrCreate(task.AttemptId, task.JobName);
 
         // Start heartbeat loop IMMEDIATELY after claim (protects long scene downloads, extraction, rendering, and frame uploads!)
         var heartbeatLoop = RunAttemptHeartbeatLoopAsync(
@@ -612,7 +737,7 @@ public sealed class NodeAgentWorker(
                 task.ScenePackageSha256,
                 task.SceneEntryRelativePath,
                 workDir,
-                (destFile, ct) => client.DownloadScenePackageAsync(task.JobId, destFile, ct),
+                (destFile, ct) => DownloadSceneWithProgressLogAsync(slotId, task.JobId, destFile, ct),
                 combinedWorkCts.Token);
 
             var computePref = EnumParsers.ParseComputeDevice(task.ComputeDevice);
@@ -622,6 +747,10 @@ public sealed class NodeAgentWorker(
                 computePref,
                 task.ResolvedBackend,
                 backendPolicy);
+
+            logger.LogInformation(
+                "[Slot #{Slot}] Starte Blender {Ver} (Backend={Backend}) für '{JobName}' | Frames [{Frames}]...",
+                slotId, profile.DetectedVersion ?? profile.Key, effectiveBackend, task.JobName, frameListText);
 
             var localClaimed = new ClaimedRenderTask(
                 task.JobId,
@@ -695,6 +824,25 @@ public sealed class NodeAgentWorker(
                     logContent),
                 leaseGuard,
                 CancellationToken.None);
+
+            if (execResult.Succeeded)
+            {
+                logger.LogInformation(
+                    "[Slot #{Slot}] Render-Task '{JobName}' (Frames [{Frames}]) erfolgreich abgeschlossen in {Dur} (ExitCode={Exit}).",
+                    slotId, task.JobName, frameListText, FormatElapsed(taskSw.Elapsed), execResult.ExitCode);
+            }
+            else if (execResult.WasCancelled && userCancelCts.IsCancellationRequested)
+            {
+                logger.LogInformation(
+                    "[Slot #{Slot}] Render-Task '{JobName}' nach {Dur} auf Benutzerwunsch abgebrochen.",
+                    slotId, task.JobName, FormatElapsed(taskSw.Elapsed));
+            }
+            else
+            {
+                logger.LogWarning(
+                    "[Slot #{Slot}] Render-Task '{JobName}' nach {Dur} fehlgeschlagen (ExitCode={Exit}): {Err}",
+                    slotId, task.JobName, FormatElapsed(taskSw.Elapsed), execResult.ExitCode, execResult.ErrorMessage);
+            }
         }
         catch (OperationCanceledException) when (leaseLostCts.IsCancellationRequested)
         {
@@ -984,6 +1132,13 @@ public sealed class NodeAgentWorker(
         CancellationTokenSource leaseLostCts,
         CancellationToken ct)
     {
+        var fileMb = File.Exists(sourceFilePath) ? new FileInfo(sourceFilePath).Length / (1024.0 * 1024.0) : 0.0;
+        var hasPreview = !string.IsNullOrWhiteSpace(previewSourcePath) && File.Exists(previewSourcePath);
+        logger.LogInformation(
+            "[Upload] Übertrage Frame {Frame} an Controller ({Mb:F2} MB{Preview})...",
+            frameNumber, fileMb, hasPreview ? " + PNG-Vorschau" : string.Empty);
+
+        var uploadSw = Stopwatch.StartNew();
         var backoffSeconds = new[] { 1, 2, 5, 10 };
         for (var i = 0; i <= backoffSeconds.Length; i++)
         {
@@ -995,6 +1150,10 @@ public sealed class NodeAgentWorker(
             try
             {
                 await client.UploadFrameAsync(attemptId, frameNumber, leaseToken, sourceFilePath, previewSourcePath, ct);
+                uploadSw.Stop();
+                logger.LogInformation(
+                    "[Upload] Frame {Frame} erfolgreich veröffentlicht ({Mb:F2} MB in {Sec:F1} s).",
+                    frameNumber, fileMb, uploadSw.Elapsed.TotalSeconds);
                 return true;
             }
             catch (LeaseExpiredException)
@@ -1062,6 +1221,61 @@ public sealed class NodeAgentWorker(
                 await Task.Delay(TimeSpan.FromSeconds(backoff[i]), ct);
             }
         }
+    }
+
+    private async Task DownloadSceneWithProgressLogAsync(int slotId, Guid jobId, string destinationFilePath, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        var lastLogTs = Stopwatch.GetTimestamp();
+        long finalBytes = 0;
+
+        await client.DownloadScenePackageAsync(jobId, destinationFilePath, ct, (downloaded, total) =>
+        {
+            finalBytes = downloaded;
+            var nowTs = Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(lastLogTs, nowTs) >= TimeSpan.FromSeconds(5))
+            {
+                lastLogTs = nowTs;
+                var dlMb = downloaded / (1024.0 * 1024.0);
+                var speedMbS = sw.Elapsed.TotalSeconds > 0.1 ? dlMb / sw.Elapsed.TotalSeconds : 0.0;
+                if (total is > 0)
+                {
+                    var totalMb = total.Value / (1024.0 * 1024.0);
+                    var pct = Math.Clamp(downloaded * 100.0 / total.Value, 0.0, 100.0);
+                    logger.LogInformation(
+                        "[Slot #{Slot}] Download: {Dl:F1} / {Total:F1} MB ({Pct:0.0} %, {Speed:F1} MB/s)",
+                        slotId, dlMb, totalMb, pct, speedMbS);
+                }
+                else
+                {
+                    logger.LogInformation(
+                        "[Slot #{Slot}] Download: {Dl:F1} MB ({Speed:F1} MB/s)",
+                        slotId, dlMb, speedMbS);
+                }
+            }
+        });
+
+        sw.Stop();
+        var totalDlMb = finalBytes / (1024.0 * 1024.0);
+        var avgSpeed = sw.Elapsed.TotalSeconds > 0.05 ? totalDlMb / sw.Elapsed.TotalSeconds : totalDlMb;
+        logger.LogInformation(
+            "[Slot #{Slot}] Download abgeschlossen: {Mb:F1} MB in {Sec:F1} s ({Speed:F1} MB/s).",
+            slotId, totalDlMb, sw.Elapsed.TotalSeconds, avgSpeed);
+    }
+
+    private static string FormatElapsed(TimeSpan elapsed)
+    {
+        if (elapsed.TotalHours >= 1)
+        {
+            return $"{(int)elapsed.TotalHours}h {elapsed.Minutes:D2}m {elapsed.Seconds:D2}s";
+        }
+
+        if (elapsed.TotalMinutes >= 1)
+        {
+            return $"{elapsed.Minutes}m {elapsed.Seconds:D2}s";
+        }
+
+        return $"{elapsed.TotalSeconds:F1}s";
     }
 
     private static void TryDeleteDirectory(string path)

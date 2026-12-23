@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -55,8 +56,10 @@ public sealed class NodeSceneCache
             var entryDir = Path.Combine(_cacheRoot, normalizedSha);
             var readyMarker = Path.Combine(entryDir, ".ready");
 
+            var shortSha = normalizedSha[..12];
             if (!File.Exists(readyMarker))
             {
+                _logger.LogInformation("[Cache] Miss ({Sha}…) – lade Szenenpaket ({Type}) vom Controller herunter...", shortSha, packageType);
                 EvictIfNeeded(excludeHash: normalizedSha);
 
                 var stageDir = Path.Combine(_cacheRoot, $".tmp_{Guid.NewGuid():N}"[..13]);
@@ -66,12 +69,18 @@ public sealed class NodeSceneCache
                     var downloadFile = Path.Combine(stageDir, packageType == ScenePackageType.ZipArchive ? "package.zip" : "scene.blend");
                     await downloadToFileAsync(downloadFile, cancellationToken);
 
+                    var fileSizeMb = new FileInfo(downloadFile).Length / (1024.0 * 1024.0);
+                    _logger.LogInformation("[Cache] Prüfe SHA-256-Prüfsumme ({Mb:F1} MB)...", fileSizeMb);
+                    var hashSw = Stopwatch.StartNew();
                     var actualSha = await ComputeSha256Async(downloadFile, cancellationToken);
+                    hashSw.Stop();
                     if (!string.Equals(actualSha, normalizedSha, StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException(
                             $"Szenen-Download SHA-256-Abweichung (erwartet: {normalizedSha}, erhalten: {actualSha}).");
                     }
+
+                    _logger.LogInformation("[Cache] SHA-256 verifiziert ({Sha}…) in {Sec:F1} s.", shortSha, hashSw.Elapsed.TotalSeconds);
 
                     if (packageType == ScenePackageType.SingleBlend)
                     {
@@ -83,25 +92,34 @@ public sealed class NodeSceneCache
                     }
                     else
                     {
+                        _logger.LogInformation("[Cache] Entpacke ZIP-Szenenpaket...");
+                        var extractSw = Stopwatch.StartNew();
                         var extractedDir = Path.Combine(stageDir, "extracted");
-                        await SafeZipExtractor.ExtractAsync(
+                        var extracted = await SafeZipExtractor.ExtractAsync(
                             downloadFile,
                             extractedDir,
                             _options.MaxArchiveEntries,
                             _options.MaxExtractedBytes,
                             cancellationToken: cancellationToken);
                         File.Delete(downloadFile);
+                        extractSw.Stop();
+                        _logger.LogInformation("[Cache] ZIP entpackt ({Count} Dateien in {Sec:F1} s).", extracted.EntryCount, extractSw.Elapsed.TotalSeconds);
                     }
 
                     await File.WriteAllTextAsync(Path.Combine(stageDir, ".ready"), DateTime.UtcNow.ToString("O"), cancellationToken);
 
                     await CommitStageDirectoryAsync(stageDir, entryDir, cancellationToken);
+                    _logger.LogInformation("[Cache] Szenenpaket {Sha}… im lokalen Cache gespeichert.", shortSha);
                 }
                 catch
                 {
                     TryDeleteDirectory(stageDir);
                     throw;
                 }
+            }
+            else
+            {
+                _logger.LogInformation("[Cache] Treffer ({Sha}…) – nutze zwischengespeicherte Szene.", shortSha);
             }
 
             // Touch LRU marker & increment active refcount while still inside hashLock
@@ -138,7 +156,11 @@ public sealed class NodeSceneCache
                         File.Delete(materializedPath);
                     }
 
+                    var copySw = Stopwatch.StartNew();
                     File.Copy(canonicalBlend, materializedPath, overwrite: true);
+                    copySw.Stop();
+                    var blendMb = new FileInfo(materializedPath).Length / (1024.0 * 1024.0);
+                    _logger.LogInformation("[Cache] Arbeitskopie bereitgestellt: {File} ({Mb:F1} MB in {Sec:F1} s).", normalizedName, blendMb, copySw.Elapsed.TotalSeconds);
 
                     return new MaterializedScene(materializedPath, lease);
                 }

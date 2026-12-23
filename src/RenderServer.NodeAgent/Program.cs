@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RenderServer.Application.Abstractions;
 using RenderServer.Application.Options;
@@ -10,6 +11,11 @@ using RenderServer.Execution.Blender;
 using RenderServer.NodeAgent;
 
 var builder = Host.CreateApplicationBuilder(args);
+builder.Logging.AddSimpleConsole(options =>
+{
+    options.SingleLine = true;
+    options.TimestampFormat = "HH:mm:ss ";
+});
 builder.Services.AddWindowsService(options => options.ServiceName = "BlenderRenderServerNode");
 
 builder.Services.AddOptions<NodeAgentOptions>()

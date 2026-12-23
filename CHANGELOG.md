@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Allowed manual retry of individual or all `Failed` tasks while a multi-node job is still `Running` or `Queued` (`JobService.RetryJobAsync`, `SqliteRenderTaskQueue.RequeueFailedTasksAsync`, and `JobDetail.razor`), keeping active sibling tasks untouched and preserving `Running` job state atomically under `_reservationLock`.
+- Added rich single-line timestamped console progress logging to `RenderServer.NodeAgent` covering startup configuration, detected Blender profiles/backends, idle waiting status, task/validation claiming, cache hit/miss, live scene download progress (MB, %, MB/s), SHA-256 verification and ZIP extraction timing, Blender launch, throttled live sample/frame progress, frame upload status, and completion summaries.
 
 ### Fixed
 
