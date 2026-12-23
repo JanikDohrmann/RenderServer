@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- **Worker Time Windows, Runtime Disable & Soft/Hard Cutoff (`Controller` + `Remote Nodes`):**
+  - Added weekly local-timezone render schedules (`WorkerScheduleEvaluator`) supporting weekday selections, overnight wrap-around windows (e.g. `19:00–07:00`), full-day windows (`00:00–24:00`), and DST-safe next-transition calculation.
+  - Added persistent `LocalWorkerSettings` table and `RenderNodes.ScheduleJson` column via EF Core migration `20261223140000_AddWorkerSchedulingAndTimeWindows`, enabling runtime `Enabled` / `Draining` / `Disabled` control and scheduling for the local controller worker without restarts.
+  - Added configurable `SoftStop` (finish active frame, then pause) and `HardStop` (immediately interrupt active local or remote attempts and re-queue frames cleanly without consuming `LeaseRecoveryCount` or `RetryCount`) cutoff policies.
+  - Protected waiting `Validating` jobs from `MaxValidationQueueWaitSeconds` timeouts while all configured local and online remote workers are intentionally paused by schedule or disabled, and automatically re-enqueued waiting validations when a worker becomes active again.
+  - Added REST API endpoints (`/api/system/local-worker`, `/api/system/local-worker/scheduling`, `/api/system/local-worker/schedule`, `/api/system/nodes/{nodeId}/scheduling`, `/api/system/nodes/{nodeId}/schedule`) and a full schedule editor with quick presets on `/nodes`.
+
 ## [1.0.2] - 2026-12-23
 
 ### Added
@@ -89,7 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/JanikDohrmann/RenderServer/releases/tag/v1.0.0

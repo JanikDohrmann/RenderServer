@@ -279,6 +279,9 @@ public interface IRenderTaskQueue
         CancellationToken cancellationToken);
     void RegisterRunningAttemptCancellation(Guid jobId, Guid attemptId, CancellationTokenSource cts);
     void UnregisterRunningAttemptCancellation(Guid jobId, Guid attemptId);
+    void RegisterRunningAttemptPreemption(Guid attemptId, CancellationTokenSource cts);
+    void UnregisterRunningAttemptPreemption(Guid attemptId);
+    void PreemptLocalRunningAttempts();
 }
 
 public interface IJobValidationQueue

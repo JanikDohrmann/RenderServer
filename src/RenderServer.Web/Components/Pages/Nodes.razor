@@ -4,7 +4,7 @@
 @inject INodeRegistryService NodeRegistry
 @inject NavigationManager Navigation
 
-<h1>Render-Nodes (Multi-Node Farm)</h1>
+<h1>Worker, Nodes &amp; Zeitpläne</h1>
 
 @if (!string.IsNullOrEmpty(_error))
 {
@@ -24,7 +24,7 @@
         </div>
         <div class="muted" style="margin-bottom:8px;">Einrichtung auf dem Render-Node:</div>
         <div class="mono" style="padding:10px; background:#090b0f; border-radius:6px; word-break:break-all;">
-            dotnet RenderServer.NodeAgent.dll --setup-token @_createdToken.PlaintextToken
+            RenderServer.NodeAgent.exe --setup-token @_createdToken.PlaintextToken
         </div>
         <div style="margin-top:10px;">
             <button class="btn btn-sm" @onclick="() => _createdToken = null">Schließen</button>
@@ -32,10 +32,110 @@
     </div>
 }
 
+@if (_localWorker is not null)
+{
+    <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+            <div>
+                <h2 style="margin:0;">Lokaler Controller-Worker</h2>
+                <div class="muted" style="margin-top:4px;">
+                    @if (_localWorker.ConfiguredEnabled)
+                    {
+                        <span>Steuert, ob und wann dieser Server selbst lokal in Blender rendert.</span>
+                    }
+                    else
+                    {
+                        <span>Lokaler Worker ist per Konfiguration (Controller-Only) abgeschaltet.</span>
+                    }
+                </div>
+            </div>
+            <button class="btn btn-sm" @onclick="RefreshAsync" disabled="@_busy">Aktualisieren</button>
+        </div>
+
+        <table class="table" style="margin-top:12px;">
+            <thead>
+                <tr>
+                    <th>Worker</th>
+                    <th>Modus &amp; Zeitplan</th>
+                    <th>Slots &amp; Aktivität</th>
+                    <th>Blender-Profile</th>
+                    <th>Aktionen</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>
+                        <strong>Controller (Lokal)</strong>
+                        @if (!string.IsNullOrWhiteSpace(_localWorker.DrainReason))
+                        {
+                            <div class="muted" style="color:#fbbf24;">Grund: @_localWorker.DrainReason</div>
+                        }
+                    </td>
+                    <td>
+                        <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;">
+                            <span class="badge @GetModeBadgeClass(_localWorker.SchedulingMode)">@_localWorker.SchedulingMode</span>
+                            <span class="badge @GetEffectiveBadgeClass(_localWorker.ScheduleStatus.EffectiveStatus)">@_localWorker.ScheduleStatus.Summary</span>
+                            @if (_localWorker.Schedule.CutoffPolicy == "HardStop")
+                            {
+                                <span class="badge badge-failed" title="Laufende Frames werden bei Zeitfenster-Ende oder Deaktivierung sofort unterbrochen und neu eingereiht.">Hard-Stop</span>
+                            }
+                        </div>
+                        @if (_localWorker.Schedule.Enabled)
+                        {
+                            <div class="muted mono" style="font-size:0.8rem; margin-top:4px;">
+                                @FormatWindowsCompact(_localWorker.Schedule)
+                            </div>
+                        }
+                    </td>
+                    <td class="mono">
+                        @(_localWorker.ActiveRenderAttempts + _localWorker.ActiveValidationAttempts) / @_localWorker.MaxConcurrentTasks
+                        @if (!string.IsNullOrWhiteSpace(_localWorker.CurrentJobName))
+                        {
+                            <div class="muted">@_localWorker.CurrentJobName @(_localWorker.CurrentFrame.HasValue ? $"(Frame {_localWorker.CurrentFrame})" : "")</div>
+                        }
+                    </td>
+                    <td>
+                        @if (_localWorker.Profiles.Count == 0)
+                        {
+                            <span class="muted">Keine lokalen Profile</span>
+                        }
+                        else
+                        {
+                            @foreach (var p in _localWorker.Profiles)
+                            {
+                                <div class="mono" style="font-size:0.85rem;">
+                                    @p.Key (@p.DetectedVersion): @string.Join(", ", p.AvailableBackends)
+                                </div>
+                            }
+                        }
+                    </td>
+                    <td style="display:flex; gap:6px; flex-wrap:wrap;">
+                        @if (_localWorker.ConfiguredEnabled)
+                        {
+                            @if (_localWorker.SchedulingMode != "Enabled")
+                            {
+                                <button class="btn btn-sm btn-primary" @onclick="() => SetLocalModeAsync(NodeSchedulingMode.Enabled)" disabled="@_busy">Aktivieren</button>
+                            }
+                            @if (_localWorker.SchedulingMode != "Draining")
+                            {
+                                <button class="btn btn-sm" @onclick="() => SetLocalModeAsync(NodeSchedulingMode.Draining)" disabled="@_busy">Drain</button>
+                            }
+                            @if (_localWorker.SchedulingMode != "Disabled")
+                            {
+                                <button class="btn btn-sm btn-danger" @onclick="() => SetLocalModeAsync(NodeSchedulingMode.Disabled)" disabled="@_busy">Deaktivieren</button>
+                            }
+                            <button class="btn btn-sm" @onclick="OpenLocalScheduleEditor" disabled="@_busy">Zeitplan</button>
+                        }
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+}
+
 <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-        <h2 style="margin:0;">Registrierte Nodes (@_nodes.Count)</h2>
-        <button class="btn btn-sm" @onclick="RefreshAsync" disabled="@_busy">Aktualisieren</button>
+        <h2 style="margin:0;">Registrierte Remote-Nodes (@_nodes.Count)</h2>
     </div>
 
     @if (_nodes.Count == 0)
@@ -48,7 +148,7 @@
             <thead>
                 <tr>
                     <th>Node</th>
-                    <th>Verbindung / Modus</th>
+                    <th>Verbindung, Modus &amp; Zeitplan</th>
                     <th>Slots &amp; Aktivität</th>
                     <th>Blender-Profile &amp; Backends</th>
                     <th>Letzter Heartbeat</th>
@@ -58,6 +158,8 @@
             <tbody>
                 @foreach (var node in _nodes)
                 {
+                    var effStatus = node.ScheduleStatus?.EffectiveStatus ?? node.SchedulingMode;
+                    var effSummary = node.ScheduleStatus?.Summary ?? node.SchedulingMode;
                     <tr>
                         <td>
                             <strong>@node.Name</strong>
@@ -71,8 +173,24 @@
                             }
                         </td>
                         <td>
-                            <span class="badge @(node.Connectivity == "Online" ? "badge-completed" : "badge-failed")">@node.Connectivity</span>
-                            <span class="badge @(node.SchedulingMode == "Enabled" ? "badge-running" : node.SchedulingMode == "Draining" ? "badge-queued" : "badge-cancelled")" style="margin-left:4px;">@node.SchedulingMode</span>
+                            <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;">
+                                <span class="badge @(node.Connectivity == "Online" ? "badge-completed" : "badge-failed")">@node.Connectivity</span>
+                                <span class="badge @GetModeBadgeClass(node.SchedulingMode)">@node.SchedulingMode</span>
+                                @if (node.Connectivity == "Online")
+                                {
+                                    <span class="badge @GetEffectiveBadgeClass(effStatus)">@effSummary</span>
+                                }
+                                @if (node.Schedule?.CutoffPolicy == "HardStop")
+                                {
+                                    <span class="badge badge-failed" title="Laufende Frames werden bei Zeitfenster-Ende oder Deaktivierung sofort unterbrochen und neu eingereiht.">Hard-Stop</span>
+                                }
+                            </div>
+                            @if (node.Schedule?.Enabled == true)
+                            {
+                                <div class="muted mono" style="font-size:0.8rem; margin-top:4px;">
+                                    @FormatWindowsCompact(node.Schedule)
+                                </div>
+                            }
                         </td>
                         <td class="mono">
                             @(node.ActiveRenderAttempts + node.ActiveValidationAttempts) / @node.MaxConcurrentTasks
@@ -98,18 +216,19 @@
                         </td>
                         <td class="mono">@node.LastHeartbeatAtUtc.ToLocalTime().ToString("HH:mm:ss")</td>
                         <td style="display:flex; gap:6px; flex-wrap:wrap;">
-                            @if (node.SchedulingMode != "Draining")
-                            {
-                                <button class="btn btn-sm" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Draining)" disabled="@_busy">Drain</button>
-                            }
                             @if (node.SchedulingMode != "Enabled")
                             {
                                 <button class="btn btn-sm btn-primary" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Enabled)" disabled="@_busy">Aktivieren</button>
                             }
+                            @if (node.SchedulingMode != "Draining")
+                            {
+                                <button class="btn btn-sm" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Draining)" disabled="@_busy">Drain</button>
+                            }
                             @if (node.SchedulingMode != "Disabled")
                             {
-                                <button class="btn btn-sm" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Disabled)" disabled="@_busy">Sperren</button>
+                                <button class="btn btn-sm btn-danger" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Disabled)" disabled="@_busy">Deaktivieren</button>
                             }
+                            <button class="btn btn-sm" @onclick="() => OpenNodeScheduleEditor(node)" disabled="@_busy">Zeitplan</button>
                             <button class="btn btn-sm" @onclick="() => RotateTokenAsync(node.Id)" disabled="@_busy">Token rotieren</button>
                             @if (node.ActiveRenderAttempts + node.ActiveValidationAttempts == 0)
                             {
@@ -122,6 +241,96 @@
         </table>
     }
 </div>
+
+@if (_editingSchedule is not null)
+{
+    <div class="card" style="border-color:#38bdf8;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+            <h2 style="margin:0;">Zeitplan bearbeiten: @_editingTargetLabel</h2>
+            <button class="btn btn-sm" @onclick="CloseScheduleEditor" disabled="@_busy">Abbrechen</button>
+        </div>
+
+        <div style="margin-top:14px; display:flex; flex-direction:column; gap:14px;">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                <input type="checkbox" @bind="_editingSchedule.Enabled" />
+                <strong>Render-Zeitfenster aktivieren</strong>
+                <span class="muted">(Aus = 24/7 erlaubt, solange Modus „Enabled“ ist)</span>
+            </label>
+
+            <div class="grid-2">
+                <div class="form-group">
+                    <label>Verhalten bei Zeitfenster-Ende / Deaktivierung</label>
+                    <select class="form-control" @bind="_editingSchedule.CutoffPolicy">
+                        <option value="SoftStop">Soft-Stop (laufenden Frame fertigstellen, danach Pause)</option>
+                        <option value="HardStop">Hard-Stop (laufenden Frame sofort abbrechen &amp; zurück in Queue)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Zeitzone (Server-Lokalzeit empfohlen)</label>
+                    <input class="form-control mono" @bind="_editingSchedule.TimeZoneId" placeholder="z. B. Europe/Berlin oder W. Europe Standard Time" />
+                </div>
+            </div>
+
+            <div>
+                <div class="muted" style="margin-bottom:6px;">Schnell-Vorlagen:</div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button class="btn btn-sm" type="button" @onclick="ApplyPresetNightAndWeekend">Nachts &amp; Wochenende (Mo–Fr 19:00–07:00, Sa–So 24h)</button>
+                    <button class="btn btn-sm" type="button" @onclick="ApplyPresetNightOnly">Nur nachts (täglich 22:00–06:00)</button>
+                    <button class="btn btn-sm" type="button" @onclick="ApplyPresetWeekendOnly">Nur Wochenende (Sa–So 00:00–24:00)</button>
+                </div>
+            </div>
+
+            <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                    <strong>Erlaubte Zeitfenster (@_editingSchedule.Windows.Count)</strong>
+                    <button class="btn btn-sm" type="button" @onclick="AddScheduleWindow">+ Zeitfenster hinzufügen</button>
+                </div>
+
+                @if (_editingSchedule.Windows.Count == 0)
+                {
+                    <p class="muted">Keine Zeitfenster konfiguriert. Mit aktiviertem Zeitplan rendert dieser Worker dann nicht.</p>
+                }
+                else
+                {
+                    @for (var idx = 0; idx < _editingSchedule.Windows.Count; idx++)
+                    {
+                        var i = idx;
+                        var win = _editingSchedule.Windows[i];
+                        <div style="padding:10px; border:1px solid #263042; border-radius:8px; margin-bottom:8px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                                @foreach (var day in OrderedDays)
+                                {
+                                    var d = day;
+                                    <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer; font-size:0.88rem;">
+                                        <input type="checkbox"
+                                               checked="@win.Days.Contains(d)"
+                                               @onchange="e => ToggleWindowDay(win, d, (bool)(e.Value ?? false))" />
+                                        @DayShortLabel(d)
+                                    </label>
+                                }
+                            </div>
+                            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                                <label class="muted">Von</label>
+                                <input class="form-control mono" style="width:92px;" @bind="win.StartTime" placeholder="19:00" />
+                                <label class="muted">Bis</label>
+                                <input class="form-control mono" style="width:92px;" @bind="win.EndTime" placeholder="07:00" />
+                                <button class="btn btn-sm btn-danger" type="button" @onclick="() => RemoveScheduleWindow(i)">Entfernen</button>
+                            </div>
+                        </div>
+                    }
+                    <div class="muted" style="font-size:0.82rem;">
+                        Hinweis: Über-Mitternacht-Fenster wie <span class="mono">19:00</span> bis <span class="mono">07:00</span> sowie ganztägig <span class="mono">00:00</span> bis <span class="mono">24:00</span> werden unterstützt.
+                    </div>
+                }
+            </div>
+
+            <div style="display:flex; gap:8px;">
+                <button class="btn btn-primary" @onclick="SaveScheduleAsync" disabled="@_busy">Zeitplan speichern</button>
+                <button class="btn" @onclick="CloseScheduleEditor" disabled="@_busy">Abbrechen</button>
+            </div>
+        </div>
+    </div>
+}
 
 <div class="card">
     <h2>Neuen Render-Node anbinden</h2>
@@ -139,6 +348,28 @@
 </div>
 
 @code {
+    private static readonly DayOfWeek[] OrderedDays =
+    [
+        DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday,
+        DayOfWeek.Thursday, DayOfWeek.Friday, DayOfWeek.Saturday, DayOfWeek.Sunday
+    ];
+
+    private sealed class EditableWindow
+    {
+        public HashSet<DayOfWeek> Days { get; set; } = [];
+        public string StartTime { get; set; } = "19:00";
+        public string EndTime { get; set; } = "07:00";
+    }
+
+    private sealed class EditableSchedule
+    {
+        public bool Enabled { get; set; }
+        public string TimeZoneId { get; set; } = TimeZoneInfo.Local.Id;
+        public string CutoffPolicy { get; set; } = "SoftStop";
+        public List<EditableWindow> Windows { get; set; } = [];
+    }
+
+    private LocalWorkerStatusDto? _localWorker;
     private IReadOnlyList<RenderNodeSummaryDto> _nodes = [];
     private CreateNodeTokenResponse? _createdToken;
     private string _newNodeName = string.Empty;
@@ -146,6 +377,11 @@
     private bool _busy;
     private string? _error;
     private string? _info;
+
+    private bool _editingLocal;
+    private Guid? _editingNodeId;
+    private string _editingTargetLabel = string.Empty;
+    private EditableSchedule? _editingSchedule;
 
     protected override async Task OnInitializedAsync()
     {
@@ -157,6 +393,7 @@
         _error = null;
         try
         {
+            _localWorker = await NodeRegistry.GetLocalWorkerStatusAsync();
             _nodes = await NodeRegistry.ListNodesAsync();
         }
         catch (Exception ex)
@@ -188,6 +425,33 @@
         }
     }
 
+    private async Task SetLocalModeAsync(NodeSchedulingMode mode)
+    {
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            var reason = mode switch
+            {
+                NodeSchedulingMode.Draining => "Manuell über Dashboard pausiert (Drain).",
+                NodeSchedulingMode.Disabled => "Manuell über Dashboard deaktiviert.",
+                _ => null
+            };
+            await NodeRegistry.UpdateLocalWorkerSchedulingModeAsync(mode, reason);
+            _info = $"Lokaler Controller-Worker auf '{mode}' gesetzt.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
     private async Task SetModeAsync(Guid nodeId, NodeSchedulingMode mode)
     {
         _error = null;
@@ -195,9 +459,180 @@
         _busy = true;
         try
         {
-            var reason = mode == NodeSchedulingMode.Draining ? "Manuell über Dashboard pausiert (Drain)." : null;
+            var reason = mode switch
+            {
+                NodeSchedulingMode.Draining => "Manuell über Dashboard pausiert (Drain).",
+                NodeSchedulingMode.Disabled => "Manuell über Dashboard deaktiviert.",
+                _ => null
+            };
             await NodeRegistry.UpdateSchedulingModeAsync(nodeId, mode, reason);
             _info = $"SchedulingMode auf '{mode}' geändert.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private void OpenLocalScheduleEditor()
+    {
+        if (_localWorker is null) return;
+        _editingLocal = true;
+        _editingNodeId = null;
+        _editingTargetLabel = "Lokaler Controller-Worker";
+        _editingSchedule = ToEditable(_localWorker.Schedule);
+    }
+
+    private void OpenNodeScheduleEditor(RenderNodeSummaryDto node)
+    {
+        _editingLocal = false;
+        _editingNodeId = node.Id;
+        _editingTargetLabel = node.Name;
+        _editingSchedule = ToEditable(node.Schedule);
+    }
+
+    private void CloseScheduleEditor()
+    {
+        _editingSchedule = null;
+        _editingNodeId = null;
+        _editingLocal = false;
+    }
+
+    private static EditableSchedule ToEditable(WorkerScheduleDto? dto)
+    {
+        if (dto is null)
+        {
+            return new EditableSchedule();
+        }
+
+        return new EditableSchedule
+        {
+            Enabled = dto.Enabled,
+            TimeZoneId = string.IsNullOrWhiteSpace(dto.TimeZoneId) ? TimeZoneInfo.Local.Id : dto.TimeZoneId,
+            CutoffPolicy = string.IsNullOrWhiteSpace(dto.CutoffPolicy) ? "SoftStop" : dto.CutoffPolicy,
+            Windows = dto.Windows.Select(w => new EditableWindow
+            {
+                Days = w.DaysOfWeek.ToHashSet(),
+                StartTime = w.StartTime,
+                EndTime = w.EndTime
+            }).ToList()
+        };
+    }
+
+    private void ApplyPresetNightAndWeekend()
+    {
+        if (_editingSchedule is null) return;
+        _editingSchedule.Enabled = true;
+        _editingSchedule.Windows =
+        [
+            new EditableWindow
+            {
+                Days = [DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday],
+                StartTime = "19:00",
+                EndTime = "07:00"
+            },
+            new EditableWindow
+            {
+                Days = [DayOfWeek.Saturday, DayOfWeek.Sunday],
+                StartTime = "00:00",
+                EndTime = "24:00"
+            }
+        ];
+    }
+
+    private void ApplyPresetNightOnly()
+    {
+        if (_editingSchedule is null) return;
+        _editingSchedule.Enabled = true;
+        _editingSchedule.Windows =
+        [
+            new EditableWindow
+            {
+                Days = OrderedDays.ToHashSet(),
+                StartTime = "22:00",
+                EndTime = "06:00"
+            }
+        ];
+    }
+
+    private void ApplyPresetWeekendOnly()
+    {
+        if (_editingSchedule is null) return;
+        _editingSchedule.Enabled = true;
+        _editingSchedule.Windows =
+        [
+            new EditableWindow
+            {
+                Days = [DayOfWeek.Saturday, DayOfWeek.Sunday],
+                StartTime = "00:00",
+                EndTime = "24:00"
+            }
+        ];
+    }
+
+    private void AddScheduleWindow()
+    {
+        _editingSchedule?.Windows.Add(new EditableWindow
+        {
+            Days = [DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday],
+            StartTime = "19:00",
+            EndTime = "07:00"
+        });
+    }
+
+    private void RemoveScheduleWindow(int index)
+    {
+        if (_editingSchedule is not null && index >= 0 && index < _editingSchedule.Windows.Count)
+        {
+            _editingSchedule.Windows.RemoveAt(index);
+        }
+    }
+
+    private static void ToggleWindowDay(EditableWindow win, DayOfWeek day, bool selected)
+    {
+        if (selected)
+        {
+            win.Days.Add(day);
+        }
+        else
+        {
+            win.Days.Remove(day);
+        }
+    }
+
+    private async Task SaveScheduleAsync()
+    {
+        if (_editingSchedule is null) return;
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            var req = new UpdateWorkerScheduleRequest(
+                _editingSchedule.Enabled,
+                _editingSchedule.TimeZoneId,
+                _editingSchedule.CutoffPolicy,
+                _editingSchedule.Windows
+                    .Select(w => new ScheduleWindowDto(w.Days.ToList(), w.StartTime, w.EndTime))
+                    .ToList());
+
+            if (_editingLocal)
+            {
+                await NodeRegistry.UpdateLocalWorkerScheduleAsync(req);
+                _info = "Zeitplan für den lokalen Controller-Worker gespeichert.";
+            }
+            else if (_editingNodeId.HasValue)
+            {
+                await NodeRegistry.UpdateNodeScheduleAsync(_editingNodeId.Value, req);
+                _info = $"Zeitplan für '{_editingTargetLabel}' gespeichert.";
+            }
+
+            CloseScheduleEditor();
             await RefreshAsync();
         }
         catch (Exception ex)
@@ -250,5 +685,43 @@
         {
             _busy = false;
         }
+    }
+
+    private static string GetModeBadgeClass(string mode) => mode switch
+    {
+        "Enabled" => "badge-running",
+        "Draining" => "badge-queued",
+        _ => "badge-cancelled"
+    };
+
+    private static string GetEffectiveBadgeClass(string eff) => eff switch
+    {
+        "Active" => "badge-completed",
+        "PausedBySchedule" => "badge-queued",
+        "Draining" => "badge-queued",
+        _ => "badge-cancelled"
+    };
+
+    private static string DayShortLabel(DayOfWeek d) => d switch
+    {
+        DayOfWeek.Monday => "Mo",
+        DayOfWeek.Tuesday => "Di",
+        DayOfWeek.Wednesday => "Mi",
+        DayOfWeek.Thursday => "Do",
+        DayOfWeek.Friday => "Fr",
+        DayOfWeek.Saturday => "Sa",
+        DayOfWeek.Sunday => "So",
+        _ => d.ToString()
+    };
+
+    private static string FormatWindowsCompact(WorkerScheduleDto schedule)
+    {
+        if (schedule.Windows.Count == 0)
+        {
+            return "Keine Zeitfenster";
+        }
+
+        return string.Join(" · ", schedule.Windows.Select(w =>
+            $"{string.Join(",", w.DaysOfWeek.Select(DayShortLabel))} {w.StartTime}–{w.EndTime}"));
     }
 }

@@ -8,6 +8,7 @@ using RenderServer.Contracts.Nodes;
 using RenderServer.Domain.Entities;
 using RenderServer.Domain.Enums;
 using RenderServer.Domain.Exceptions;
+using RenderServer.Domain.Scheduling;
 using RenderServer.Infrastructure.Persistence;
 
 namespace RenderServer.Infrastructure.Services;
@@ -16,9 +17,13 @@ public sealed class NodeRegistryService(
     IDbContextFactory<RenderServerDbContext> dbFactory,
     ISecretStore secretStore,
     IOptions<MultiNodeOptions> multiNodeOptions,
+    IOptions<BlenderOptions> blenderOptions,
+    IBlenderProfileResolver localProfileResolver,
+    INodeTaskCoordinator nodeTaskCoordinator,
     ILogger<NodeRegistryService> logger) : INodeRegistryService
 {
     private readonly MultiNodeOptions _options = multiNodeOptions.Value;
+    private readonly BlenderOptions _blenderOptions = blenderOptions.Value;
 
     public async Task<CreateNodeTokenResponse> CreateNodeTokenAsync(
         string nodeName,
@@ -199,12 +204,19 @@ public sealed class NodeRegistryService(
             .Select(g => new { NodeId = g.Key, Count = g.Count() })
             .ToDictionaryAsync(x => x.NodeId, x => x.Count, cancellationToken);
 
+        var now = DateTime.UtcNow;
         var result = new List<RenderNodeSummaryDto>(nodes.Count);
         foreach (var node in nodes)
         {
             var nodeAttempts = activeRenderAttempts.Where(a => a.NodeId == node.Id).ToList();
             var primaryAttempt = nodeAttempts.FirstOrDefault();
             var valCount = activeValidationCounts.GetValueOrDefault(node.Id, 0);
+            var schedule = WorkerScheduleEvaluator.ParseJson(node.ScheduleJson);
+            var eval = WorkerScheduleEvaluator.Evaluate(
+                node.SchedulingMode,
+                schedule,
+                now,
+                isOnline: node.Connectivity == NodeConnectivity.Online);
 
             result.Add(new RenderNodeSummaryDto(
                 node.Id,
@@ -223,7 +235,9 @@ public sealed class NodeRegistryService(
                 node.TokenId,
                 node.RegisteredAtUtc,
                 node.LastHeartbeatAtUtc,
-                node.DrainReason));
+                node.DrainReason,
+                MapScheduleToDto(schedule),
+                MapEvalToDto(eval)));
         }
 
         return result;
@@ -244,9 +258,200 @@ public sealed class NodeRegistryService(
         await db.SaveChangesAsync(cancellationToken);
 
         logger.LogInformation("SchedulingMode von Render-Node '{NodeName}' ({NodeId}) auf {Mode} gesetzt.", node.Name, node.Id, mode);
+        await nodeTaskCoordinator.EnforceWorkerSchedulesAndHardStopsAsync(cancellationToken);
+
         var all = await ListNodesAsync(cancellationToken);
         return all.First(n => n.Id == nodeId);
     }
+
+    public async Task<RenderNodeSummaryDto> UpdateNodeScheduleAsync(
+        Guid nodeId,
+        UpdateWorkerScheduleRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var scheduleConfig = ParseAndValidateScheduleRequest(request);
+        var serialized = WorkerScheduleEvaluator.SerializeJson(scheduleConfig);
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var node = await db.Nodes.FirstOrDefaultAsync(n => n.Id == nodeId, cancellationToken)
+            ?? throw new DomainNotFoundException($"Render-Node '{nodeId}' wurde nicht gefunden.");
+
+        node.ScheduleJson = serialized;
+        await db.SaveChangesAsync(cancellationToken);
+
+        logger.LogInformation(
+            "Zeitplan für Render-Node '{NodeName}' ({NodeId}) aktualisiert (Enabled={Enabled}, Cutoff={Cutoff}, Windows={Count}).",
+            node.Name, node.Id, scheduleConfig.Enabled, scheduleConfig.CutoffPolicy, scheduleConfig.Windows.Count);
+
+        await nodeTaskCoordinator.EnforceWorkerSchedulesAndHardStopsAsync(cancellationToken);
+
+        var all = await ListNodesAsync(cancellationToken);
+        return all.First(n => n.Id == nodeId);
+    }
+
+    public async Task<LocalWorkerStatusDto> GetLocalWorkerStatusAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var settings = await db.LocalWorkerSettings
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+
+        var mode = settings?.SchedulingMode ?? NodeSchedulingMode.Enabled;
+        var drainReason = settings?.DrainReason;
+        var schedule = WorkerScheduleEvaluator.ParseJson(settings?.ScheduleJson);
+        var updatedAt = settings?.UpdatedAtUtc ?? DateTime.UtcNow;
+
+        var localRenderAttempts = await db.Attempts
+            .AsNoTracking()
+            .Include(a => a.Task)
+            .ThenInclude(t => t!.Job)
+            .Where(a => a.NodeId == null && a.Status == RenderAttemptStatus.Running)
+            .ToListAsync(cancellationToken);
+
+        var localValCount = await db.ValidationAttempts
+            .AsNoTracking()
+            .CountAsync(v => v.NodeId == null && v.Status == RenderAttemptStatus.Running, cancellationToken);
+
+        var localProfiles = _options.EnableLocalRenderWorker
+            ? await localProfileResolver.GetProfilesAsync(forceRefresh: false, cancellationToken)
+            : [];
+
+        var capProfiles = localProfiles
+            .Where(p => p.IsAvailable && !string.IsNullOrWhiteSpace(p.DetectedVersion))
+            .Select(p => new NodeProfileCapabilityDto(p.Key, p.DisplayName, p.DetectedVersion, p.AvailableBackends, p.Devices))
+            .ToList();
+
+        var now = DateTime.UtcNow;
+        var eval = _options.EnableLocalRenderWorker
+            ? WorkerScheduleEvaluator.Evaluate(mode, schedule, now, isOnline: true)
+            : new WorkerScheduleEvaluation(false, "Disabled", "Per Konfiguration deaktiviert (Controller-Only)", null);
+
+        var primary = localRenderAttempts.FirstOrDefault();
+
+        return new LocalWorkerStatusDto(
+            ConfiguredEnabled: _options.EnableLocalRenderWorker,
+            SchedulingMode: mode.ToString(),
+            DrainReason: drainReason,
+            MaxConcurrentTasks: Math.Max(1, _blenderOptions.MaxConcurrentTasks),
+            ActiveRenderAttempts: localRenderAttempts.Count,
+            ActiveValidationAttempts: localValCount,
+            CurrentJobName: primary?.Task?.Job?.Name,
+            CurrentFrame: primary?.Task?.CurrentFrame,
+            Profiles: capProfiles,
+            Schedule: MapScheduleToDto(schedule),
+            ScheduleStatus: MapEvalToDto(eval),
+            UpdatedAtUtc: updatedAt);
+    }
+
+    public async Task<LocalWorkerStatusDto> UpdateLocalWorkerSchedulingModeAsync(
+        NodeSchedulingMode mode,
+        string? reason,
+        CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var settings = await db.LocalWorkerSettings
+            .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+
+        var now = DateTime.UtcNow;
+        if (settings is null)
+        {
+            settings = new LocalWorkerSettings
+            {
+                Id = LocalWorkerSettings.SingletonId,
+                SchedulingMode = mode,
+                DrainReason = mode == NodeSchedulingMode.Enabled ? null : reason?.Trim(),
+                UpdatedAtUtc = now
+            };
+            db.LocalWorkerSettings.Add(settings);
+        }
+        else
+        {
+            settings.SchedulingMode = mode;
+            settings.DrainReason = mode == NodeSchedulingMode.Enabled ? null : reason?.Trim();
+            settings.UpdatedAtUtc = now;
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        logger.LogInformation("SchedulingMode des lokalen Controller-Workers auf {Mode} gesetzt.", mode);
+        await nodeTaskCoordinator.EnforceWorkerSchedulesAndHardStopsAsync(cancellationToken);
+
+        return await GetLocalWorkerStatusAsync(cancellationToken);
+    }
+
+    public async Task<LocalWorkerStatusDto> UpdateLocalWorkerScheduleAsync(
+        UpdateWorkerScheduleRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var scheduleConfig = ParseAndValidateScheduleRequest(request);
+        var serialized = WorkerScheduleEvaluator.SerializeJson(scheduleConfig);
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var settings = await db.LocalWorkerSettings
+            .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+
+        var now = DateTime.UtcNow;
+        if (settings is null)
+        {
+            settings = new LocalWorkerSettings
+            {
+                Id = LocalWorkerSettings.SingletonId,
+                SchedulingMode = NodeSchedulingMode.Enabled,
+                ScheduleJson = serialized,
+                UpdatedAtUtc = now
+            };
+            db.LocalWorkerSettings.Add(settings);
+        }
+        else
+        {
+            settings.ScheduleJson = serialized;
+            settings.UpdatedAtUtc = now;
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        logger.LogInformation(
+            "Zeitplan des lokalen Controller-Workers aktualisiert (Enabled={Enabled}, Cutoff={Cutoff}, Windows={Count}).",
+            scheduleConfig.Enabled, scheduleConfig.CutoffPolicy, scheduleConfig.Windows.Count);
+
+        await nodeTaskCoordinator.EnforceWorkerSchedulesAndHardStopsAsync(cancellationToken);
+
+        return await GetLocalWorkerStatusAsync(cancellationToken);
+    }
+
+    private static WorkerScheduleConfig ParseAndValidateScheduleRequest(UpdateWorkerScheduleRequest request)
+    {
+        var cutoff = ScheduleCutoffPolicy.SoftStop;
+        if (!string.IsNullOrWhiteSpace(request.CutoffPolicy))
+        {
+            if (!Enum.TryParse<ScheduleCutoffPolicy>(request.CutoffPolicy.Trim(), ignoreCase: true, out cutoff))
+            {
+                throw new DomainValidationException($"Ungültige CutoffPolicy '{request.CutoffPolicy}' (erlaubt: SoftStop, HardStop).");
+            }
+        }
+
+        var windows = (request.Windows ?? [])
+            .Select(w => new ScheduleWindowConfig(w.DaysOfWeek ?? [], w.StartTime ?? string.Empty, w.EndTime ?? string.Empty))
+            .ToList();
+
+        var cfg = new WorkerScheduleConfig(
+            request.Enabled,
+            string.IsNullOrWhiteSpace(request.TimeZoneId) ? TimeZoneInfo.Local.Id : request.TimeZoneId.Trim(),
+            cutoff,
+            windows);
+
+        return WorkerScheduleEvaluator.ValidateAndNormalize(cfg);
+    }
+
+    private static WorkerScheduleDto MapScheduleToDto(WorkerScheduleConfig cfg) =>
+        new(
+            cfg.Enabled,
+            cfg.TimeZoneId,
+            cfg.CutoffPolicy.ToString(),
+            cfg.Windows.Select(w => new ScheduleWindowDto(w.DaysOfWeek, w.StartTime, w.EndTime)).ToList());
+
+    private static WorkerScheduleEvaluationDto MapEvalToDto(WorkerScheduleEvaluation eval) =>
+        new(eval.IsAllowedNow, eval.EffectiveStatus, eval.Summary, eval.NextTransitionUtc);
 
     public async Task DeleteNodeAsync(Guid nodeId, CancellationToken cancellationToken = default)
     {

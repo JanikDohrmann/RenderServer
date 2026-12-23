@@ -9,6 +9,7 @@ using RenderServer.Domain.Entities;
 using RenderServer.Domain.Enums;
 using RenderServer.Domain.Exceptions;
 using RenderServer.Domain.Planning;
+using RenderServer.Domain.Scheduling;
 using RenderServer.Infrastructure.Persistence;
 
 namespace RenderServer.Infrastructure.Services;
@@ -180,6 +181,11 @@ public sealed partial class SqliteRenderTaskQueue
         int expectedRevision;
         await using (var preDb = await _dbFactory.CreateDbContextAsync(cancellationToken))
         {
+            if (!await IsLocalWorkerAllowedAsync(preDb, DateTime.UtcNow, cancellationToken))
+            {
+                return false;
+            }
+
             var snap = await preDb.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken);
             if (snap is null || snap.Status != RenderJobStatus.Validating || snap.ActiveValidationAttemptId.HasValue)
             {
@@ -235,6 +241,12 @@ public sealed partial class SqliteRenderTaskQueue
         {
             await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
             await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
+
+            if (!await IsLocalWorkerAllowedAsync(db, DateTime.UtcNow, cancellationToken))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return false;
+            }
 
             var job = await db.Jobs.FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken);
             if (job is null ||
@@ -301,7 +313,7 @@ public sealed partial class SqliteRenderTaskQueue
             node.LastHeartbeatAtUtc = readNow;
             await readDb.SaveChangesAsync(cancellationToken);
 
-            if (node.SchedulingMode != NodeSchedulingMode.Enabled)
+            if (!WorkerScheduleEvaluator.IsWorkerAllowedAt(node.SchedulingMode, node.ScheduleJson, readNow))
             {
                 return null;
             }
@@ -395,7 +407,7 @@ public sealed partial class SqliteRenderTaskQueue
                 var claimNow = DateTime.UtcNow;
 
                 var freshNode = await db.Nodes.FirstOrDefaultAsync(n => n.Id == nodeId, cancellationToken);
-                if (freshNode is null || freshNode.SchedulingMode != NodeSchedulingMode.Enabled)
+                if (freshNode is null || !WorkerScheduleEvaluator.IsWorkerAllowedAt(freshNode.SchedulingMode, freshNode.ScheduleJson, claimNow))
                 {
                     await tx.RollbackAsync(cancellationToken);
                     return null;
@@ -604,7 +616,7 @@ public sealed partial class SqliteRenderTaskQueue
             node.LastHeartbeatAtUtc = readNow;
             await readDb.SaveChangesAsync(cancellationToken);
 
-            if (node.SchedulingMode != NodeSchedulingMode.Enabled)
+            if (!WorkerScheduleEvaluator.IsWorkerAllowedAt(node.SchedulingMode, node.ScheduleJson, readNow))
             {
                 return null;
             }
@@ -683,7 +695,7 @@ public sealed partial class SqliteRenderTaskQueue
                 var claimNow = DateTime.UtcNow;
 
                 var freshNode = await db.Nodes.FirstOrDefaultAsync(n => n.Id == nodeId, cancellationToken);
-                if (freshNode is null || freshNode.SchedulingMode != NodeSchedulingMode.Enabled)
+                if (freshNode is null || !WorkerScheduleEvaluator.IsWorkerAllowedAt(freshNode.SchedulingMode, freshNode.ScheduleJson, claimNow))
                 {
                     await tx.RollbackAsync(cancellationToken);
                     return null;
@@ -822,6 +834,25 @@ public sealed partial class SqliteRenderTaskQueue
             {
                 node.Connectivity = NodeConnectivity.Online;
                 node.LastHeartbeatAtUtc = now;
+
+                if (WorkerScheduleEvaluator.ShouldHardStopNow(node.SchedulingMode, node.ScheduleJson, now))
+                {
+                    var preemptEv = await PreemptRemoteRenderAttemptLockedAsync(
+                        db,
+                        attempt,
+                        now,
+                        node.SchedulingMode == NodeSchedulingMode.Disabled
+                            ? $"Node '{node.Name}' wurde deaktiviert (Hard-Stop) – Task zurück in Queue."
+                            : $"Zeitfenster von Node '{node.Name}' beendet (Hard-Stop) – Task zurück in Queue.",
+                        cancellationToken);
+                    await db.SaveChangesAsync(cancellationToken);
+                    if (preemptEv is not null)
+                    {
+                        await _progressReporter.PublishAsync(preemptEv, CancellationToken.None);
+                    }
+
+                    throw new DomainConflictException("Worker wurde durch Zeitplan oder Deaktivierung gestoppt (schedule_hard_stop).");
+                }
             }
 
             if (request.CurrentFrame.HasValue)
@@ -925,6 +956,18 @@ public sealed partial class SqliteRenderTaskQueue
             {
                 node.Connectivity = NodeConnectivity.Online;
                 node.LastHeartbeatAtUtc = now;
+
+                if (WorkerScheduleEvaluator.ShouldHardStopNow(node.SchedulingMode, node.ScheduleJson, now))
+                {
+                    PreemptRemoteValidationAttemptLocked(
+                        valAttempt,
+                        now,
+                        node.SchedulingMode == NodeSchedulingMode.Disabled
+                            ? $"Node '{node.Name}' wurde deaktiviert (Hard-Stop) – Validierung zurück in Queue."
+                            : $"Zeitfenster von Node '{node.Name}' beendet (Hard-Stop) – Validierung zurück in Queue.");
+                    await db.SaveChangesAsync(cancellationToken);
+                    throw new DomainConflictException("Worker wurde durch Zeitplan oder Deaktivierung gestoppt (schedule_hard_stop).");
+                }
             }
 
             await db.SaveChangesAsync(cancellationToken);
@@ -1492,6 +1535,7 @@ public sealed partial class SqliteRenderTaskQueue
     public async Task RunLeaseWatchdogSweepAsync(CancellationToken cancellationToken = default)
     {
         var publishedEvents = new List<JobLiveEventDto>();
+        List<Guid> localWakeupJobs = [];
 
         await _reservationLock.WaitAsync(cancellationToken);
         try
@@ -1647,6 +1691,8 @@ public sealed partial class SqliteRenderTaskQueue
             }
 
             // 3. Enforce MaxValidationQueueWaitSeconds for unclaimed Validating jobs
+            //    (Pause timeout when all configured local / online remote workers are intentionally
+            //    paused by schedule or disabled, so jobs submitted before an overnight render window stay queued.)
             var waitCutoff = now.AddSeconds(-_multiNodeOptions.MaxValidationQueueWaitSeconds);
             var timedOutValidations = await db.Jobs
                 .Where(j => j.Status == RenderJobStatus.Validating
@@ -1655,14 +1701,45 @@ public sealed partial class SqliteRenderTaskQueue
                             && j.ValidationQueuedAtUtc <= waitCutoff)
                 .ToListAsync(cancellationToken);
 
-            foreach (var job in timedOutValidations)
+            if (timedOutValidations.Count > 0)
             {
-                ReturnValidatingJobToDraftLocked(
-                    db,
-                    job,
-                    $"Kein passender Render-Node innerhalb des Validierungs-Wartezeitlimits ({_multiNodeOptions.MaxValidationQueueWaitSeconds} s) verfügbar.",
-                    now);
-                publishedEvents.Add(new JobLiveEventDto(LiveEventTypes.StatusChanged, job.Id, null, null, now, JobStatus: RenderJobStatus.Draft.ToString(), Message: job.ErrorMessage));
+                var localSettingsForTimeout = await db.LocalWorkerSettings
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+                var localModeForTimeout = localSettingsForTimeout?.SchedulingMode ?? NodeSchedulingMode.Enabled;
+                var localAllowedForTimeout = _multiNodeOptions.EnableLocalRenderWorker &&
+                    WorkerScheduleEvaluator.IsWorkerAllowedAt(localModeForTimeout, localSettingsForTimeout?.ScheduleJson, now);
+                var localIntentionallyPaused = _multiNodeOptions.EnableLocalRenderWorker && !localAllowedForTimeout;
+
+                var onlineNodesForTimeout = await db.Nodes
+                    .AsNoTracking()
+                    .Where(n => n.Connectivity == NodeConnectivity.Online)
+                    .ToListAsync(cancellationToken);
+
+                var anyRemoteAllowed = onlineNodesForTimeout.Any(n =>
+                    WorkerScheduleEvaluator.IsWorkerAllowedAt(n.SchedulingMode, n.ScheduleJson, now));
+                var anyRemoteIntentionallyPaused = onlineNodesForTimeout.Any(n =>
+                    !WorkerScheduleEvaluator.IsWorkerAllowedAt(n.SchedulingMode, n.ScheduleJson, now));
+
+                var allWorkersIntentionallyPaused =
+                    !localAllowedForTimeout && !anyRemoteAllowed && (localIntentionallyPaused || anyRemoteIntentionallyPaused);
+
+                foreach (var job in timedOutValidations)
+                {
+                    if (allWorkersIntentionallyPaused)
+                    {
+                        // Postpone validation queue wait while the farm is intentionally paused by schedule/disabled
+                        job.ValidationQueuedAtUtc = now;
+                        continue;
+                    }
+
+                    ReturnValidatingJobToDraftLocked(
+                        db,
+                        job,
+                        $"Kein passender Render-Node innerhalb des Validierungs-Wartezeitlimits ({_multiNodeOptions.MaxValidationQueueWaitSeconds} s) verfügbar.",
+                        now);
+                    publishedEvents.Add(new JobLiveEventDto(LiveEventTypes.StatusChanged, job.Id, null, null, now, JobStatus: RenderJobStatus.Draft.ToString(), Message: job.ErrorMessage));
+                }
             }
 
             // 4. Mark silent nodes Offline (without altering SchedulingMode)
@@ -1677,6 +1754,9 @@ public sealed partial class SqliteRenderTaskQueue
                 _logger.LogWarning("Render-Node '{NodeName}' ({NodeId}) als Offline markiert (letzter Heartbeat: {LastHb:O}).", node.Name, node.Id, node.LastHeartbeatAtUtc);
             }
 
+            // 5. Enforce Hard-Stop schedule cutoffs & manual disables for both local and remote workers
+            localWakeupJobs = await EnforceWorkerSchedulesAndHardStopsLockedAsync(db, now, publishedEvents, cancellationToken);
+
             await db.SaveChangesAsync(cancellationToken);
         }
         finally
@@ -1684,9 +1764,215 @@ public sealed partial class SqliteRenderTaskQueue
             _reservationLock.Release();
         }
 
+        if (localWakeupJobs.Count > 0 && _validationQueue is not null)
+        {
+            foreach (var wakeJobId in localWakeupJobs)
+            {
+                await _validationQueue.EnqueueForValidationAsync(wakeJobId, cancellationToken);
+            }
+        }
+
         foreach (var ev in publishedEvents)
         {
             await _progressReporter.PublishAsync(ev, CancellationToken.None);
+        }
+    }
+
+    public async Task EnforceWorkerSchedulesAndHardStopsAsync(CancellationToken cancellationToken = default)
+    {
+        var publishedEvents = new List<JobLiveEventDto>();
+        List<Guid> localWakeupJobs;
+
+        await _reservationLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
+            var now = DateTime.UtcNow;
+
+            localWakeupJobs = await EnforceWorkerSchedulesAndHardStopsLockedAsync(db, now, publishedEvents, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            _reservationLock.Release();
+        }
+
+        if (localWakeupJobs.Count > 0 && _validationQueue is not null)
+        {
+            foreach (var wakeJobId in localWakeupJobs)
+            {
+                await _validationQueue.EnqueueForValidationAsync(wakeJobId, cancellationToken);
+            }
+        }
+
+        foreach (var ev in publishedEvents)
+        {
+            await _progressReporter.PublishAsync(ev, CancellationToken.None);
+        }
+    }
+
+    private async Task<List<Guid>> EnforceWorkerSchedulesAndHardStopsLockedAsync(
+        RenderServerDbContext db,
+        DateTime now,
+        List<JobLiveEventDto> publishedEvents,
+        CancellationToken cancellationToken)
+    {
+        var localWakeupJobs = new List<Guid>();
+
+        // 1. Local Controller Worker Hard-Stop & validation wake-up
+        var localSettings = await db.LocalWorkerSettings
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+        var localMode = localSettings?.SchedulingMode ?? NodeSchedulingMode.Enabled;
+
+        if (_multiNodeOptions.EnableLocalRenderWorker &&
+            WorkerScheduleEvaluator.ShouldHardStopNow(localMode, localSettings?.ScheduleJson, now))
+        {
+            PreemptLocalRunningAttempts();
+        }
+        else if (_multiNodeOptions.EnableLocalRenderWorker &&
+                 _validationQueue is not null &&
+                 WorkerScheduleEvaluator.IsWorkerAllowedAt(localMode, localSettings?.ScheduleJson, now))
+        {
+            var waitingValidations = await db.Jobs
+                .AsNoTracking()
+                .Where(j => j.Status == RenderJobStatus.Validating && j.ActiveValidationAttemptId == null)
+                .OrderByDescending(j => j.Priority)
+                .ThenBy(j => j.ValidationQueuedAtUtc ?? j.CreatedAtUtc)
+                .Select(j => j.Id)
+                .ToListAsync(cancellationToken);
+
+            localWakeupJobs.AddRange(waitingValidations);
+        }
+
+        // 2. Remote Nodes Hard-Stop preemption (re-queues tasks cleanly WITHOUT burning LeaseRecoveryCount!)
+        var allNodes = await db.Nodes.AsNoTracking().ToListAsync(cancellationToken);
+        var hardStopNodes = allNodes
+            .Where(n => WorkerScheduleEvaluator.ShouldHardStopNow(n.SchedulingMode, n.ScheduleJson, now))
+            .ToDictionary(n => n.Id, n => n);
+
+        if (hardStopNodes.Count > 0)
+        {
+            var hardStopIds = hardStopNodes.Keys.ToList();
+
+            var runningRemoteRenderAttempts = await db.Attempts
+                .Include(a => a.Task)
+                .ThenInclude(t => t!.Job)
+                .Where(a => a.NodeId != null && hardStopIds.Contains(a.NodeId.Value) && a.Status == RenderAttemptStatus.Running)
+                .ToListAsync(cancellationToken);
+
+            foreach (var attempt in runningRemoteRenderAttempts)
+            {
+                var node = hardStopNodes[attempt.NodeId!.Value];
+                var reason = node.SchedulingMode == NodeSchedulingMode.Disabled
+                    ? $"Node '{node.Name}' wurde deaktiviert (Hard-Stop) – Task zurück in Queue."
+                    : $"Zeitfenster von Node '{node.Name}' beendet (Hard-Stop) – Task zurück in Queue.";
+
+                var ev = await PreemptRemoteRenderAttemptLockedAsync(db, attempt, now, reason, cancellationToken);
+                if (ev is not null)
+                {
+                    publishedEvents.Add(ev);
+                }
+            }
+
+            var runningRemoteValAttempts = await db.ValidationAttempts
+                .Include(v => v.Job)
+                .Where(v => v.NodeId != null && hardStopIds.Contains(v.NodeId.Value) && v.Status == RenderAttemptStatus.Running)
+                .ToListAsync(cancellationToken);
+
+            foreach (var valAttempt in runningRemoteValAttempts)
+            {
+                var node = hardStopNodes[valAttempt.NodeId!.Value];
+                var reason = node.SchedulingMode == NodeSchedulingMode.Disabled
+                    ? $"Node '{node.Name}' wurde deaktiviert (Hard-Stop) – Validierung zurück in Queue."
+                    : $"Zeitfenster von Node '{node.Name}' beendet (Hard-Stop) – Validierung zurück in Queue.";
+
+                PreemptRemoteValidationAttemptLocked(valAttempt, now, reason);
+            }
+        }
+
+        return localWakeupJobs;
+    }
+
+    private async Task<JobLiveEventDto?> PreemptRemoteRenderAttemptLockedAsync(
+        RenderServerDbContext db,
+        RenderAttempt attempt,
+        DateTime now,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        var task = attempt.Task;
+        var job = task?.Job;
+
+        attempt.Status = RenderAttemptStatus.Interrupted;
+        attempt.EndedAtUtc = now;
+        attempt.ErrorMessage = reason;
+
+        if (task is null || job is null)
+        {
+            return null;
+        }
+
+        if (task.ActiveAttemptId == attempt.Id)
+        {
+            task.ActiveAttemptId = null;
+        }
+
+        if (job.Status is RenderJobStatus.Cancelling or RenderJobStatus.Cancelled)
+        {
+            attempt.Status = RenderAttemptStatus.Cancelled;
+            task.Status = RenderTaskStatus.Cancelled;
+            task.CompletedAtUtc ??= now;
+            await UpdateJobStatusAfterTaskChangeAsync(db, job, now, "Abbruch abgeschlossen.", cancellationToken);
+            return new JobLiveEventDto(LiveEventTypes.StatusChanged, job.Id, task.Id, attempt.Id, now, JobStatus: job.Status.ToString(), Message: "Abbruch abgeschlossen.");
+        }
+
+        var taskFrames = task.GetFrameNumbers();
+        var validCount = await db.Artifacts
+            .Where(a => a.JobId == job.Id
+                        && a.IntegrityStatus == ArtifactIntegrityStatus.Valid
+                        && taskFrames.Contains(a.FrameNumber))
+            .Select(a => a.FrameNumber)
+            .Distinct()
+            .CountAsync(cancellationToken);
+
+        if (taskFrames.Count > 0 && validCount >= taskFrames.Count)
+        {
+            task.Status = RenderTaskStatus.Completed;
+            task.ProgressPercent = 100.0;
+            task.CompletedAtUtc ??= now;
+            task.ErrorMessage = null;
+            await UpdateJobStatusAfterTaskChangeAsync(db, job, now, $"Task #{task.SequenceNumber} anhand vollständiger Frames abgeschlossen.", cancellationToken);
+            return new JobLiveEventDto(LiveEventTypes.StatusChanged, job.Id, task.Id, attempt.Id, now, JobStatus: job.Status.ToString(), Message: $"Task #{task.SequenceNumber} abgeschlossen.");
+        }
+
+        // Schedule Hard-Stop is an intentional preemption — re-queue cleanly WITHOUT burning LeaseRecoveryCount or RetryCount!
+        task.Status = RenderTaskStatus.Queued;
+        task.ProgressPercent = taskFrames.Count > 0
+            ? Math.Round((double)validCount / taskFrames.Count * 100.0, 1)
+            : 0.0;
+        task.ErrorMessage = null;
+        await UpdateJobStatusAfterTaskChangeAsync(db, job, now, reason, cancellationToken);
+        return new JobLiveEventDto(LiveEventTypes.StatusChanged, job.Id, task.Id, attempt.Id, now, JobStatus: job.Status.ToString(), Message: reason);
+    }
+
+    private static void PreemptRemoteValidationAttemptLocked(
+        RenderValidationAttempt valAttempt,
+        DateTime now,
+        string reason)
+    {
+        valAttempt.Status = RenderAttemptStatus.Interrupted;
+        valAttempt.EndedAtUtc = now;
+        valAttempt.ErrorMessage = reason;
+
+        var job = valAttempt.Job;
+        if (job is not null && job.ActiveValidationAttemptId == valAttempt.Id)
+        {
+            job.ActiveValidationAttemptId = null;
+            if (job.Status == RenderJobStatus.Validating)
+            {
+                job.ValidationQueuedAtUtc = now;
+            }
         }
     }
 

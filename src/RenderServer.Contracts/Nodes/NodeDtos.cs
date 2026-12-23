@@ -142,6 +142,23 @@ public sealed record UploadFrameResponse(
     string Sha256,
     bool WasIdempotentDuplicate);
 
+public sealed record ScheduleWindowDto(
+    IReadOnlyList<DayOfWeek> DaysOfWeek,
+    string StartTime,
+    string EndTime);
+
+public sealed record WorkerScheduleDto(
+    bool Enabled,
+    string TimeZoneId,
+    string CutoffPolicy,
+    IReadOnlyList<ScheduleWindowDto> Windows);
+
+public sealed record WorkerScheduleEvaluationDto(
+    bool IsAllowedNow,
+    string EffectiveStatus,
+    string Summary,
+    DateTime? NextTransitionUtc);
+
 public sealed record RenderNodeSummaryDto(
     Guid Id,
     string Name,
@@ -159,7 +176,23 @@ public sealed record RenderNodeSummaryDto(
     string TokenId,
     DateTime RegisteredAtUtc,
     DateTime LastHeartbeatAtUtc,
-    string? DrainReason);
+    string? DrainReason,
+    WorkerScheduleDto? Schedule = null,
+    WorkerScheduleEvaluationDto? ScheduleStatus = null);
+
+public sealed record LocalWorkerStatusDto(
+    bool ConfiguredEnabled,
+    string SchedulingMode,
+    string? DrainReason,
+    int MaxConcurrentTasks,
+    int ActiveRenderAttempts,
+    int ActiveValidationAttempts,
+    string? CurrentJobName,
+    int? CurrentFrame,
+    IReadOnlyList<NodeProfileCapabilityDto> Profiles,
+    WorkerScheduleDto Schedule,
+    WorkerScheduleEvaluationDto ScheduleStatus,
+    DateTime UpdatedAtUtc);
 
 public sealed record CreateNodeTokenRequest(
     string NodeName,
@@ -174,3 +207,9 @@ public sealed record CreateNodeTokenResponse(
 public sealed record UpdateNodeSchedulingRequest(
     string SchedulingMode,
     string? Reason = null);
+
+public sealed record UpdateWorkerScheduleRequest(
+    bool Enabled,
+    string? TimeZoneId,
+    string CutoffPolicy,
+    IReadOnlyList<ScheduleWindowDto> Windows);

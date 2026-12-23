@@ -211,9 +211,21 @@ public sealed class RenderNode
     public DateTime RegisteredAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime LastHeartbeatAtUtc { get; set; } = DateTime.UtcNow;
     public string? DrainReason { get; set; }
+    public string? ScheduleJson { get; set; }
 
     public List<RenderAttempt> RenderAttempts { get; set; } = [];
     public List<RenderValidationAttempt> ValidationAttempts { get; set; } = [];
+}
+
+public sealed class LocalWorkerSettings
+{
+    public const int SingletonId = 1;
+
+    public int Id { get; set; } = SingletonId;
+    public NodeSchedulingMode SchedulingMode { get; set; } = NodeSchedulingMode.Enabled;
+    public string? DrainReason { get; set; }
+    public string? ScheduleJson { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
 public sealed class RenderValidationAttempt

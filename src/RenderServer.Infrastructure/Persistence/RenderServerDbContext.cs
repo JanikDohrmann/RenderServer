@@ -53,6 +53,7 @@ public sealed class RenderServerDbContext(DbContextOptions<RenderServerDbContext
     public DbSet<RenderTask> Tasks => Set<RenderTask>();
     public DbSet<RenderAttempt> Attempts => Set<RenderAttempt>();
     public DbSet<RenderNode> Nodes => Set<RenderNode>();
+    public DbSet<LocalWorkerSettings> LocalWorkerSettings => Set<LocalWorkerSettings>();
     public DbSet<RenderValidationAttempt> ValidationAttempts => Set<RenderValidationAttempt>();
     public DbSet<JobArtifact> Artifacts => Set<JobArtifact>();
     public DbSet<JobEvent> Events => Set<JobEvent>();
@@ -135,9 +136,20 @@ public sealed class RenderServerDbContext(DbContextOptions<RenderServerDbContext
             entity.Property(e => e.TagsJson).IsRequired();
             entity.Property(e => e.TokenId).HasMaxLength(64).IsRequired();
             entity.Property(e => e.DrainReason).HasMaxLength(500);
+            entity.Property(e => e.ScheduleJson);
             entity.HasIndex(e => e.Name).IsUnique();
             entity.HasIndex(e => e.TokenId).IsUnique();
             entity.HasIndex(e => new { e.Connectivity, e.SchedulingMode });
+        });
+
+        modelBuilder.Entity<LocalWorkerSettings>(entity =>
+        {
+            entity.ToTable("LocalWorkerSettings");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).ValueGeneratedNever();
+            entity.Property(e => e.SchedulingMode).HasConversion<string>().HasMaxLength(32).ValueGeneratedNever();
+            entity.Property(e => e.DrainReason).HasMaxLength(500);
+            entity.Property(e => e.ScheduleJson);
         });
 
         modelBuilder.Entity<RenderValidationAttempt>(entity =>

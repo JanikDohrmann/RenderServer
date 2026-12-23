@@ -2967,6 +2967,132 @@ public sealed class MultiNodeAcceptanceTests : IDisposable
         Assert.Equal(afterRetry.Tasks[1].Id, reclaim.TaskId);
     }
 
+    [Fact]
+    public async Task WorkerSchedule_BlocksClaimsOutsideWindow_AndEnforcesHardStopWithoutBurningLeaseBudget()
+    {
+        using var factory = CreateControllerOnlyFactory(out _);
+        var (apiClient, nodeClient, nodeId) = await SetupApiAndNodeAsync(factory, "node-scheduled", "5.3.1", ["CPU"]);
+
+        var jobId = await CreateUploadAndRemotelyValidateJobAsync(apiClient, nodeClient, nodeId, frameStart: 1, frameEnd: 1, chunkSize: 1);
+
+        // Configure a schedule with NO active windows (effectively paused by schedule)
+        var pauseScheduleResp = await apiClient.PutAsJsonAsync(
+            $"/api/system/nodes/{nodeId}/schedule",
+            new UpdateWorkerScheduleRequest(Enabled: true, TimeZoneId: "UTC", CutoffPolicy: "SoftStop", Windows: []));
+        Assert.Equal(HttpStatusCode.OK, pauseScheduleResp.StatusCode);
+        var pausedNode = (await pauseScheduleResp.Content.ReadFromJsonAsync<RenderNodeSummaryDto>())!;
+        Assert.NotNull(pausedNode.ScheduleStatus);
+        Assert.False(pausedNode.ScheduleStatus.IsAllowedNow);
+        Assert.Equal("PausedBySchedule", pausedNode.ScheduleStatus.EffectiveStatus);
+
+        // Node MUST NOT be able to claim work while outside its schedule window
+        var blockedClaim = await nodeClient.PostAsync($"/api/nodes/{nodeId}/tasks/claim", null);
+        Assert.Equal(HttpStatusCode.NoContent, blockedClaim.StatusCode);
+
+        // Enable 24/7 window (all days 00:00-24:00) with HardStop policy -> node CAN claim now!
+        var allDays = Enum.GetValues<DayOfWeek>();
+        var allowScheduleResp = await apiClient.PutAsJsonAsync(
+            $"/api/system/nodes/{nodeId}/schedule",
+            new UpdateWorkerScheduleRequest(
+                Enabled: true,
+                TimeZoneId: "UTC",
+                CutoffPolicy: "HardStop",
+                Windows: [new ScheduleWindowDto(allDays, "00:00", "24:00")]));
+        Assert.Equal(HttpStatusCode.OK, allowScheduleResp.StatusCode);
+
+        var claimResp = await nodeClient.PostAsync($"/api/nodes/{nodeId}/tasks/claim", null);
+        Assert.Equal(HttpStatusCode.OK, claimResp.StatusCode);
+        var claimed = (await claimResp.Content.ReadFromJsonAsync<ClaimedRemoteRenderTaskDto>())!;
+
+        // Now move schedule outside window with HardStop -> immediately preempts attempt & re-queues task cleanly!
+        var hardStopResp = await apiClient.PutAsJsonAsync(
+            $"/api/system/nodes/{nodeId}/schedule",
+            new UpdateWorkerScheduleRequest(Enabled: true, TimeZoneId: "UTC", CutoffPolicy: "HardStop", Windows: []));
+        Assert.Equal(HttpStatusCode.OK, hardStopResp.StatusCode);
+
+        // Task MUST be back in Queued with LeaseRecoveryCount == 0 (hard-stop must NOT burn recovery budget!)
+        var jobAfterPreempt = (await apiClient.GetFromJsonAsync<JobDetailDto>($"/api/jobs/{jobId}"))!;
+        Assert.Equal("Queued", jobAfterPreempt.Summary.Status);
+        Assert.Equal("Queued", jobAfterPreempt.Tasks[0].Status);
+        Assert.Equal(0, jobAfterPreempt.Tasks[0].LeaseRecoveryCount);
+        Assert.Equal("Interrupted", jobAfterPreempt.Tasks[0].Attempts[0].Status);
+
+        // Remote node's next heartbeat receives 409 Conflict so its local watchdog immediately stops Blender
+        var hbResp = await nodeClient.PostAsJsonAsync(
+            $"/api/nodes/{nodeId}/attempts/{claimed.AttemptId}/heartbeat",
+            new AttemptHeartbeatRequest(claimed.LeaseToken));
+        Assert.Equal(HttpStatusCode.Conflict, hbResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task LocalControllerWorker_CanBeDisabledAndScheduledAtRuntime_ViaSystemApi()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var dbPath = Path.Combine(_tempRoot, $"local_sched_{id}.db");
+        var jobsPath = Path.Combine(_tempRoot, $"local_jobs_{id}");
+        var secretsPath = Path.Combine(_tempRoot, $"local_sec_{id}", "auth.json");
+        var dpPath = Path.Combine(_tempRoot, $"local_dp_{id}");
+
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Development");
+            builder.UseSetting("RenderServer:DisableBackgroundWorkers", "true");
+            builder.UseSetting("RenderServer:EnableLocalRenderWorker", "true");
+            builder.UseSetting("MultiNode:Enabled", "true");
+            builder.UseSetting("MultiNode:EnableLocalRenderWorker", "true");
+            builder.UseSetting("Storage:DatabasePath", dbPath);
+            builder.UseSetting("Storage:RootPath", jobsPath);
+            builder.UseSetting("Storage:MinFreeBytes", "1048576");
+            builder.UseSetting("Security:SecretsFilePath", secretsPath);
+            builder.UseSetting("Security:DataProtectionKeysPath", dpPath);
+            builder.UseSetting("Security:RequireHttps", "false");
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IBlenderProfileResolver>();
+                services.AddSingleton<IBlenderProfileResolver>(new StaticNodeProfileResolver("blender-5.3", "5.3.1", ["CPU"]));
+            });
+        });
+
+        var secretStore = factory.Services.GetRequiredService<ISecretStore>();
+        var (_, apiKey) = await secretStore.CreateApiKeyAsync("LocalScheduleClient");
+        var apiClient = factory.CreateClient();
+        apiClient.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
+
+        // Default local worker is Enabled & Active (24/7)
+        var initialLocal = (await apiClient.GetFromJsonAsync<LocalWorkerStatusDto>("/api/system/local-worker"))!;
+        Assert.True(initialLocal.ConfiguredEnabled);
+        Assert.Equal("Enabled", initialLocal.SchedulingMode);
+        Assert.True(initialLocal.ScheduleStatus.IsAllowedNow);
+
+        // Create & enqueue a job in Validating state
+        var createResp = await apiClient.PostAsJsonAsync("/api/jobs", new CreateJobRequest(
+            "LocalScheduleJob", 0, "blender-5.3", "CPU", 1, 1, 1, 1, "PNG", 8));
+        createResp.EnsureSuccessStatusCode();
+        var jobId = (await createResp.Content.ReadFromJsonAsync<JobDetailDto>())!.Summary.Id;
+        await UploadMinimalBlendAsync(apiClient, jobId, "scene.blend");
+        var enq = await apiClient.PostAsJsonAsync($"/api/jobs/{jobId}/enqueue", new EnqueueJobRequest());
+        Assert.Equal(HttpStatusCode.Accepted, enq.StatusCode);
+
+        // Disable local worker at runtime via API -> TryClaimLocalValidationAsync MUST return false!
+        var disableResp = await apiClient.PutAsJsonAsync(
+            "/api/system/local-worker/scheduling",
+            new UpdateNodeSchedulingRequest("Disabled", "Tagsüber deaktiviert"));
+        Assert.Equal(HttpStatusCode.OK, disableResp.StatusCode);
+        var disabledLocal = (await disableResp.Content.ReadFromJsonAsync<LocalWorkerStatusDto>())!;
+        Assert.Equal("Disabled", disabledLocal.SchedulingMode);
+        Assert.False(disabledLocal.ScheduleStatus.IsAllowedNow);
+
+        var coordinator = factory.Services.GetRequiredService<INodeTaskCoordinator>();
+        Assert.False(await coordinator.TryClaimLocalValidationAsync(jobId));
+
+        // Re-enable local worker -> TryClaimLocalValidationAsync succeeds!
+        var enableResp = await apiClient.PutAsJsonAsync(
+            "/api/system/local-worker/scheduling",
+            new UpdateNodeSchedulingRequest("Enabled"));
+        Assert.Equal(HttpStatusCode.OK, enableResp.StatusCode);
+        Assert.True(await coordinator.TryClaimLocalValidationAsync(jobId));
+    }
+
     // ---------- Helpers ----------
 
     private WebApplicationFactory<Program> CreateControllerOnlyFactory(

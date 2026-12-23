@@ -50,6 +50,17 @@ internal sealed class RenderServerDbContextModelSnapshot : ModelSnapshot
             b.ToTable("JobEvents", (string?)null);
         });
 
+        modelBuilder.Entity("RenderServer.Domain.Entities.LocalWorkerSettings", b =>
+        {
+            b.Property<int>("Id").HasColumnType("INTEGER");
+            b.Property<string>("DrainReason").HasMaxLength(500).HasColumnType("TEXT");
+            b.Property<string>("ScheduleJson").HasColumnType("TEXT");
+            b.Property<string>("SchedulingMode").IsRequired().HasMaxLength(32).HasColumnType("TEXT");
+            b.Property<DateTime>("UpdatedAtUtc").HasColumnType("TEXT");
+            b.HasKey("Id");
+            b.ToTable("LocalWorkerSettings", (string?)null);
+        });
+
         modelBuilder.Entity("RenderServer.Domain.Entities.RenderAttempt", b =>
         {
             b.Property<Guid>("Id").ValueGeneratedOnAdd().HasColumnType("TEXT");
@@ -136,6 +147,7 @@ internal sealed class RenderServerDbContextModelSnapshot : ModelSnapshot
             b.Property<string>("Name").IsRequired().HasMaxLength(200).HasColumnType("TEXT");
             b.Property<string>("OperatingSystem").IsRequired().HasMaxLength(200).HasColumnType("TEXT");
             b.Property<DateTime>("RegisteredAtUtc").HasColumnType("TEXT");
+            b.Property<string>("ScheduleJson").HasColumnType("TEXT");
             b.Property<string>("SchedulingMode").IsRequired().HasMaxLength(32).HasColumnType("TEXT");
             b.Property<string>("TagsJson").IsRequired().HasColumnType("TEXT");
             b.Property<string>("TokenId").IsRequired().HasMaxLength(64).HasColumnType("TEXT");

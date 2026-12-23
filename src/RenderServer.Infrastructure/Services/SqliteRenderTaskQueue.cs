@@ -10,6 +10,7 @@ using RenderServer.Domain.Entities;
 using RenderServer.Domain.Enums;
 using RenderServer.Domain.Exceptions;
 using RenderServer.Domain.Planning;
+using RenderServer.Domain.Scheduling;
 using RenderServer.Infrastructure.Persistence;
 
 namespace RenderServer.Infrastructure.Services;
@@ -28,6 +29,7 @@ public sealed partial class SqliteRenderTaskQueue : IRenderTaskQueue, INodeTaskC
     private readonly ILogger<SqliteRenderTaskQueue> _logger;
     private readonly SemaphoreSlim _reservationLock = new(1, 1);
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, CancellationTokenSource>> _runningCts = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _localPreemptCts = new();
 
     public void Dispose() => _reservationLock.Dispose();
 
@@ -73,8 +75,53 @@ public sealed partial class SqliteRenderTaskQueue : IRenderTaskQueue, INodeTaskC
         }
     }
 
+    public void RegisterRunningAttemptPreemption(Guid attemptId, CancellationTokenSource cts)
+    {
+        _localPreemptCts[attemptId] = cts;
+    }
+
+    public void UnregisterRunningAttemptPreemption(Guid attemptId)
+    {
+        _localPreemptCts.TryRemove(attemptId, out _);
+    }
+
+    public void PreemptLocalRunningAttempts()
+    {
+        foreach (var (_, cts) in _localPreemptCts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // Ignore disposed CTS
+            }
+        }
+    }
+
+    private async Task<bool> IsLocalWorkerAllowedAsync(RenderServerDbContext db, DateTime utcNow, CancellationToken cancellationToken)
+    {
+        if (!_multiNodeOptions.EnableLocalRenderWorker)
+        {
+            return false;
+        }
+
+        var settings = await db.LocalWorkerSettings
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == LocalWorkerSettings.SingletonId, cancellationToken);
+
+        var mode = settings?.SchedulingMode ?? NodeSchedulingMode.Enabled;
+        return WorkerScheduleEvaluator.IsWorkerAllowedAt(mode, settings?.ScheduleJson, utcNow);
+    }
+
     public async Task<ClaimedRenderTask?> ClaimNextTaskAsync(CancellationToken cancellationToken)
     {
+        if (!_multiNodeOptions.EnableLocalRenderWorker)
+        {
+            return null;
+        }
+
         Contracts.Nodes.NodeCapabilitiesDto? localCapabilities = null;
         if (_localProfileResolver is not null)
         {
@@ -91,6 +138,11 @@ public sealed partial class SqliteRenderTaskQueue : IRenderTaskQueue, INodeTaskC
         List<(Guid TaskId, Guid JobId, int SceneRevision, bool HasScenePackage)> eligibleCandidates;
         await using (var readDb = await _dbFactory.CreateDbContextAsync(cancellationToken))
         {
+            if (!await IsLocalWorkerAllowedAsync(readDb, DateTime.UtcNow, cancellationToken))
+            {
+                return null;
+            }
+
             var rawCandidates = await readDb.Tasks
                 .AsNoTracking()
                 .Include(t => t.Job)
@@ -164,6 +216,12 @@ public sealed partial class SqliteRenderTaskQueue : IRenderTaskQueue, INodeTaskC
             {
                 await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
                 await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
+
+                if (!await IsLocalWorkerAllowedAsync(db, DateTime.UtcNow, cancellationToken))
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return null;
+                }
 
                 var candidate = await db.Tasks
                     .Include(t => t.Job)

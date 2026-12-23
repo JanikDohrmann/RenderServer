@@ -86,6 +86,12 @@ public enum NodeSchedulingMode
     Disabled = 2
 }
 
+public enum ScheduleCutoffPolicy
+{
+    SoftStop = 0,
+    HardStop = 1
+}
+
 public enum BlenderVersionMatchPolicy
 {
     Exact = 0,

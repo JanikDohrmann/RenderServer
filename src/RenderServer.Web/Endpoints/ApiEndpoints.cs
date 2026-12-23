@@ -43,8 +43,80 @@ public static class ApiEndpoints
             var list = await nodeRegistry.ListNodesAsync(ct);
             return Results.Ok(list);
         })
-        .WithSummary("Registrierte Render-Nodes und ihren Status abrufen")
+        .WithSummary("Registrierte Render-Nodes und ihren Status inkl. Zeitplan abrufen")
         .Produces<IReadOnlyList<Contracts.Nodes.RenderNodeSummaryDto>>(StatusCodes.Status200OK);
+
+        system.MapPut("/nodes/{nodeId:guid}/scheduling", async (
+            Guid nodeId,
+            [FromBody] Contracts.Nodes.UpdateNodeSchedulingRequest request,
+            INodeRegistryService nodeRegistry,
+            CancellationToken ct) =>
+        {
+            if (!Enum.TryParse<Domain.Enums.NodeSchedulingMode>(request.SchedulingMode?.Trim(), ignoreCase: true, out var mode))
+            {
+                throw new DomainValidationException($"Ungültiger SchedulingMode '{request.SchedulingMode}' (erlaubt: Enabled, Draining, Disabled).");
+            }
+
+            var updated = await nodeRegistry.UpdateSchedulingModeAsync(nodeId, mode, request.Reason, ct);
+            return Results.Ok(updated);
+        })
+        .WithSummary("Scheduling-Modus eines Remote-Nodes ändern (Enabled, Draining, Disabled)")
+        .Produces<Contracts.Nodes.RenderNodeSummaryDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
+
+        system.MapPut("/nodes/{nodeId:guid}/schedule", async (
+            Guid nodeId,
+            [FromBody] Contracts.Nodes.UpdateWorkerScheduleRequest request,
+            INodeRegistryService nodeRegistry,
+            CancellationToken ct) =>
+        {
+            var updated = await nodeRegistry.UpdateNodeScheduleAsync(nodeId, request, ct);
+            return Results.Ok(updated);
+        })
+        .WithSummary("Render-Zeitfenster und Cutoff-Policy (SoftStop/HardStop) eines Remote-Nodes festlegen")
+        .Produces<Contracts.Nodes.RenderNodeSummaryDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
+
+        system.MapGet("/local-worker", async (
+            INodeRegistryService nodeRegistry,
+            CancellationToken ct) =>
+        {
+            var status = await nodeRegistry.GetLocalWorkerStatusAsync(ct);
+            return Results.Ok(status);
+        })
+        .WithSummary("Status, Modus und Zeitplan des lokalen Controller-Workers abrufen")
+        .Produces<Contracts.Nodes.LocalWorkerStatusDto>(StatusCodes.Status200OK);
+
+        system.MapPut("/local-worker/scheduling", async (
+            [FromBody] Contracts.Nodes.UpdateNodeSchedulingRequest request,
+            INodeRegistryService nodeRegistry,
+            CancellationToken ct) =>
+        {
+            if (!Enum.TryParse<Domain.Enums.NodeSchedulingMode>(request.SchedulingMode?.Trim(), ignoreCase: true, out var mode))
+            {
+                throw new DomainValidationException($"Ungültiger SchedulingMode '{request.SchedulingMode}' (erlaubt: Enabled, Draining, Disabled).");
+            }
+
+            var updated = await nodeRegistry.UpdateLocalWorkerSchedulingModeAsync(mode, request.Reason, ct);
+            return Results.Ok(updated);
+        })
+        .WithSummary("Scheduling-Modus des lokalen Controller-Workers ändern (Enabled, Draining, Disabled)")
+        .Produces<Contracts.Nodes.LocalWorkerStatusDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
+
+        system.MapPut("/local-worker/schedule", async (
+            [FromBody] Contracts.Nodes.UpdateWorkerScheduleRequest request,
+            INodeRegistryService nodeRegistry,
+            CancellationToken ct) =>
+        {
+            var updated = await nodeRegistry.UpdateLocalWorkerScheduleAsync(request, ct);
+            return Results.Ok(updated);
+        })
+        .WithSummary("Render-Zeitfenster und Cutoff-Policy (SoftStop/HardStop) des lokalen Controller-Workers festlegen")
+        .Produces<Contracts.Nodes.LocalWorkerStatusDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
 
         system.MapGet("/status", async (
             bool? refresh,

@@ -168,11 +168,14 @@ public sealed class InProcessRenderWorker : BackgroundService
 
     private async Task ExecuteClaimedTaskAsync(ClaimedRenderTask claimed, CancellationToken stoppingToken)
     {
-        // Keep user cancellation completely separate from host shutdown so a graceful service stop
-        // marks the attempt as Interrupted/Queued instead of permanently Cancelling the task.
+        // Keep user cancellation completely separate from host shutdown & schedule preemption so a graceful
+        // service stop or Hard-Stop marks the attempt as Interrupted/Queued instead of permanently Cancelling the task.
         using var userCancelCts = new CancellationTokenSource();
-        using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(userCancelCts.Token, stoppingToken);
+        using var preemptCts = new CancellationTokenSource();
+        using var shutdownOrPreemptCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, preemptCts.Token);
+        using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(userCancelCts.Token, shutdownOrPreemptCts.Token);
         _taskQueue.RegisterRunningAttemptCancellation(claimed.JobId, claimed.AttemptId, userCancelCts);
+        _taskQueue.RegisterRunningAttemptPreemption(claimed.AttemptId, preemptCts);
 
         try
         {
@@ -263,13 +266,37 @@ public sealed class InProcessRenderWorker : BackgroundService
                     return artifactId.HasValue;
                 },
                 userCancelCts.Token,
-                stoppingToken);
+                shutdownOrPreemptCts.Token);
+
+            if (preemptCts.IsCancellationRequested && !userCancelCts.IsCancellationRequested && !execResult.Succeeded)
+            {
+                execResult = execResult with
+                {
+                    WasCancelled = false,
+                    WasHostShutdown = true,
+                    IsTransientFailure = true,
+                    ErrorMessage = "Lokaler Worker durch Zeitplan/Deaktivierung gestoppt (Hard-Stop) – Task zurück in Queue."
+                };
+            }
 
             await _taskQueue.CompleteAttemptAsync(
                 claimed.JobId,
                 claimed.TaskId,
                 claimed.AttemptId,
                 execResult,
+                CancellationToken.None);
+        }
+        catch (OperationCanceledException) when (preemptCts.IsCancellationRequested && !userCancelCts.IsCancellationRequested)
+        {
+            _logger.LogInformation("Lokaler Worker Hard-Stop während Task {TaskId} (Job {JobId}); Versuch wird unterbrochen und neu eingereiht.", claimed.TaskId, claimed.JobId);
+            await _taskQueue.CompleteAttemptAsync(
+                claimed.JobId,
+                claimed.TaskId,
+                claimed.AttemptId,
+                new RenderExecutionResult(
+                    false, false, true, null, null, null,
+                    "Lokaler Worker durch Zeitplan/Deaktivierung gestoppt (Hard-Stop) – Task zurück in Queue.",
+                    WasHostShutdown: true),
                 CancellationToken.None);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested && !userCancelCts.IsCancellationRequested)
@@ -295,6 +322,7 @@ public sealed class InProcessRenderWorker : BackgroundService
         finally
         {
             _taskQueue.UnregisterRunningAttemptCancellation(claimed.JobId, claimed.AttemptId);
+            _taskQueue.UnregisterRunningAttemptPreemption(claimed.AttemptId);
             await _storage.CleanupAttemptWorkDirectoryAsync(claimed.StorageDirectory, claimed.TaskId, claimed.AttemptId, CancellationToken.None);
         }
     }

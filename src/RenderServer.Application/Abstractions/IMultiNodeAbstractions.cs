@@ -43,6 +43,10 @@ public interface INodeRegistryService
     Task<NodeIdleHeartbeatResponse> RecordIdleHeartbeatAsync(Guid authenticatedNodeId, NodeIdleHeartbeatRequest request, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<RenderNodeSummaryDto>> ListNodesAsync(CancellationToken cancellationToken = default);
     Task<RenderNodeSummaryDto> UpdateSchedulingModeAsync(Guid nodeId, NodeSchedulingMode mode, string? reason, CancellationToken cancellationToken = default);
+    Task<RenderNodeSummaryDto> UpdateNodeScheduleAsync(Guid nodeId, UpdateWorkerScheduleRequest request, CancellationToken cancellationToken = default);
+    Task<LocalWorkerStatusDto> GetLocalWorkerStatusAsync(CancellationToken cancellationToken = default);
+    Task<LocalWorkerStatusDto> UpdateLocalWorkerSchedulingModeAsync(NodeSchedulingMode mode, string? reason, CancellationToken cancellationToken = default);
+    Task<LocalWorkerStatusDto> UpdateLocalWorkerScheduleAsync(UpdateWorkerScheduleRequest request, CancellationToken cancellationToken = default);
     Task DeleteNodeAsync(Guid nodeId, CancellationToken cancellationToken = default);
 }
 
@@ -75,6 +79,7 @@ public interface INodeTaskCoordinator
 
     Task EnsureScenePackageAsync(Guid jobId, CancellationToken cancellationToken = default);
     Task RunLeaseWatchdogSweepAsync(CancellationToken cancellationToken = default);
+    Task EnforceWorkerSchedulesAndHardStopsAsync(CancellationToken cancellationToken = default);
     Task RunOrphanUploadSweepAsync(bool includeRecent, CancellationToken cancellationToken = default);
     Task<bool> TryClaimLocalValidationAsync(Guid jobId, CancellationToken cancellationToken = default);
 }
