@@ -189,5 +189,6 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" \
             release-assets/* \
+            --repo "${{ github.repository }}" \
             --title "RenderServer ${{ github.ref_name }}" \
             --generate-notes
