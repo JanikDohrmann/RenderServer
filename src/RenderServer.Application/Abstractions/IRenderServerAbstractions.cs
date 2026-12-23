@@ -271,6 +271,12 @@ public interface IRenderTaskQueue
     Task CompleteAttemptAsync(Guid jobId, Guid taskId, Guid attemptId, RenderExecutionResult result, CancellationToken cancellationToken);
     Task RunStartupRecoveryAsync(CancellationToken cancellationToken);
     Task RequestJobCancellationAsync(Guid jobId, string? reason, CancellationToken cancellationToken);
+    Task RequeueFailedTasksAsync(
+        Guid jobId,
+        IReadOnlyCollection<Guid> taskIds,
+        IReadOnlyCollection<Guid> artifactIdsToRemove,
+        IReadOnlyCollection<Guid> verifiedArtifactIds,
+        CancellationToken cancellationToken);
     void RegisterRunningAttemptCancellation(Guid jobId, Guid attemptId, CancellationTokenSource cts);
     void UnregisterRunningAttemptCancellation(Guid jobId, Guid attemptId);
 }

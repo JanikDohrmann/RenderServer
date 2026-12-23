@@ -840,7 +840,7 @@ public sealed class JobService : IJobService
 
             if (!job.CanRetry)
             {
-                throw new DomainConflictException($"Retry ist nur im Status 'Failed' erlaubt (aktuell: '{job.Status}').");
+                throw new DomainConflictException($"Retry ist nur im Status 'Failed', 'Running' oder 'Queued' erlaubt (aktuell: '{job.Status}').");
             }
 
             var failedTasks = job.Tasks.Where(t => t.Status == RenderTaskStatus.Failed).ToList();
@@ -864,7 +864,8 @@ public sealed class JobService : IJobService
             var retriedFrames = failedTasks.SelectMany(t => t.GetFrameNumbers()).ToHashSet();
             var taskArtifacts = job.Artifacts.Where(a => retriedFrames.Contains(a.FrameNumber)).ToList();
             var blockedFrames = new List<int>();
-            var toRemove = new List<JobArtifact>();
+            var artifactIdsToRemove = new List<Guid>();
+            var verifiedArtifactIds = new List<Guid>();
 
             foreach (var artifact in taskArtifacts)
             {
@@ -881,8 +882,7 @@ public sealed class JobService : IJobService
                 {
                     if (artifact.IntegrityStatus == ArtifactIntegrityStatus.Unverified)
                     {
-                        artifact.IntegrityStatus = ArtifactIntegrityStatus.Valid;
-                        artifact.IntegrityError = null;
+                        verifiedArtifactIds.Add(artifact.Id);
                     }
 
                     continue;
@@ -897,7 +897,7 @@ public sealed class JobService : IJobService
 
                 if (isolated)
                 {
-                    toRemove.Add(artifact);
+                    artifactIdsToRemove.Add(artifact.Id);
                 }
                 else
                 {
@@ -915,46 +915,22 @@ public sealed class JobService : IJobService
                     task.ErrorMessage = msg;
                 }
 
-                job.ErrorMessage = msg;
+                if (job.Status == RenderJobStatus.Failed)
+                {
+                    job.ErrorMessage = msg;
+                }
+
                 await db.SaveChangesAsync(cancellationToken);
                 throw new DomainConflictException(msg);
             }
 
-            if (toRemove.Count > 0)
-            {
-                db.Artifacts.RemoveRange(toRemove);
-            }
-
-            var now = DateTime.UtcNow;
-            foreach (var task in failedTasks)
-            {
-                task.Status = RenderTaskStatus.Queued;
-                task.RetryCount = 0; // Reset automatic retry budget while preserving attempt history
-                task.LeaseRecoveryCount = 0; // Reset lease-recovery budget on manual retry
-                task.ActiveAttemptId = null;
-                task.CompletedAtUtc = null;
-                task.ErrorMessage = null;
-            }
-
-            job.ErrorMessage = null;
-            job.CompletedAtUtc = null;
-            job.QueuedAtUtc = now;
-            var ev = job.RecordStatusChange(
-                RenderJobStatus.Queued,
-                $"Manuelles Retry für {failedTasks.Count} fehlgeschlagene(n) Task(s).",
-                now);
-            db.Events.Add(ev);
-
-            await db.SaveChangesAsync(cancellationToken);
-
-            await _progressReporter.PublishAsync(new JobLiveEventDto(
-                LiveEventTypes.StatusChanged,
-                job.Id,
-                null,
-                null,
-                now,
-                JobStatus: RenderJobStatus.Queued.ToString(),
-                Message: ev.Reason), cancellationToken);
+            var targetTaskIds = failedTasks.Select(t => t.Id).ToList();
+            await _taskQueue.RequeueFailedTasksAsync(
+                jobId,
+                targetTaskIds,
+                artifactIdsToRemove,
+                verifiedArtifactIds,
+                cancellationToken);
         }
 
         return await GetJobDetailAsync(jobId, cancellationToken);

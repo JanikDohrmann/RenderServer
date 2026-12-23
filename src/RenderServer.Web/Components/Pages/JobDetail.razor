@@ -18,6 +18,7 @@ else
     var s = _job.Summary;
     var activeAttempts = s.ActiveAttempts ?? [];
     var displayPct = ComputeLiveJobProgress(s, activeAttempts);
+    var canRetryFailedTasks = s.Status is "Failed" or "Running" or "Queued" && _job.Tasks.Any(t => t.Status == "Failed");
 
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px;">
         <div>
@@ -30,7 +31,7 @@ else
             {
                 <button class="btn btn-danger btn-sm" @onclick="CancelAsync">Abbrechen</button>
             }
-            @if (s.Status == "Failed")
+            @if (canRetryFailedTasks)
             {
                 <button class="btn btn-primary btn-sm" @onclick="() => RetryAsync(null)">Alle fehlgeschlagenen Tasks wiederholen</button>
             }
@@ -288,7 +289,7 @@ else
                             {
                                 <div class="muted" style="color:#fca5a5;">@task.ErrorMessage</div>
                             }
-                            @if (s.Status == "Failed" && task.Status == "Failed")
+                            @if (s.Status is "Failed" or "Running" or "Queued" && task.Status == "Failed")
                             {
                                 <button class="btn btn-sm" style="margin-top:4px;" @onclick="() => RetryAsync([task.Id])">Nur diesen Task wiederholen</button>
                             }

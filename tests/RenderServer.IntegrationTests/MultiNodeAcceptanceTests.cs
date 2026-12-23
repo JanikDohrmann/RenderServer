@@ -2908,6 +2908,65 @@ public sealed class MultiNodeAcceptanceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task RetryFailedTasksWhileJobIsRunning_RequeuesFailedTasksWithoutInterruptingRunningTask()
+    {
+        using var factory = CreateControllerOnlyFactory(out _);
+        var (apiClient, node1Client, node1Id) = await SetupApiAndNodeAsync(factory, "node-running", "5.3.1", ["CPU"]);
+        var (_, node2Client, node2Id) = await SetupAdditionalNodeAsync(factory, "node-failed", "5.3.1", ["CPU"]);
+
+        var jobId = await CreateUploadAndRemotelyValidateJobAsync(apiClient, node1Client, node1Id, frameStart: 1, frameEnd: 2, chunkSize: 1);
+
+        // Node 1 claims Task #1 (stays Running)
+        var claim1Resp = await node1Client.PostAsync($"/api/nodes/{node1Id}/tasks/claim", null);
+        Assert.Equal(HttpStatusCode.OK, claim1Resp.StatusCode);
+        var claim1 = (await claim1Resp.Content.ReadFromJsonAsync<ClaimedRemoteRenderTaskDto>())!;
+
+        // Node 2 claims Task #2 and fails repeatedly until automatic retry budget is exhausted (Task becomes Failed)
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var claim2Resp = await node2Client.PostAsync($"/api/nodes/{node2Id}/tasks/claim", null);
+            if (claim2Resp.StatusCode == HttpStatusCode.NoContent)
+            {
+                break;
+            }
+
+            Assert.Equal(HttpStatusCode.OK, claim2Resp.StatusCode);
+            var claim2 = (await claim2Resp.Content.ReadFromJsonAsync<ClaimedRemoteRenderTaskDto>())!;
+
+            var failResp = await node2Client.PostAsJsonAsync(
+                $"/api/nodes/attempts/{claim2.AttemptId}/complete",
+                new CompleteRemoteAttemptRequest(claim2.LeaseToken, false, false, false, false, 1, null, null, "Simulierter Node-Fehler", null));
+            Assert.Equal(HttpStatusCode.OK, failResp.StatusCode);
+        }
+
+        // Verify Job is still Running, Task #1 is Running, Task #2 is Failed
+        var beforeRetry = (await apiClient.GetFromJsonAsync<JobDetailDto>($"/api/jobs/{jobId}"))!;
+        Assert.Equal("Running", beforeRetry.Summary.Status);
+        Assert.Equal("Running", beforeRetry.Tasks[0].Status);
+        Assert.Equal("Failed", beforeRetry.Tasks[1].Status);
+
+        // Retry failed Task #2 while Job is still Running!
+        var retryResp = await apiClient.PostAsJsonAsync($"/api/jobs/{jobId}/retry", new RetryJobRequest());
+        Assert.Equal(HttpStatusCode.OK, retryResp.StatusCode);
+        var afterRetry = (await retryResp.Content.ReadFromJsonAsync<JobDetailDto>())!;
+        Assert.Equal("Running", afterRetry.Summary.Status);
+        Assert.Equal("Running", afterRetry.Tasks[0].Status);
+        Assert.Equal(claim1.AttemptId, afterRetry.Tasks[0].ActiveAttemptId);
+        Assert.Equal("Queued", afterRetry.Tasks[1].Status);
+        Assert.Equal(0, afterRetry.Tasks[1].RetryCount);
+
+        // Calling retry again with no failed tasks left returns 409 Conflict
+        var secondRetry = await apiClient.PostAsJsonAsync($"/api/jobs/{jobId}/retry", new RetryJobRequest());
+        Assert.Equal(HttpStatusCode.Conflict, secondRetry.StatusCode);
+
+        // Node 2 can immediately claim re-queued Task #2 in parallel with Node 1!
+        var reclaimResp = await node2Client.PostAsync($"/api/nodes/{node2Id}/tasks/claim", null);
+        Assert.Equal(HttpStatusCode.OK, reclaimResp.StatusCode);
+        var reclaim = (await reclaimResp.Content.ReadFromJsonAsync<ClaimedRemoteRenderTaskDto>())!;
+        Assert.Equal(afterRetry.Tasks[1].Id, reclaim.TaskId);
+    }
+
     // ---------- Helpers ----------
 
     private WebApplicationFactory<Program> CreateControllerOnlyFactory(

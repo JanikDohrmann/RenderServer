@@ -1540,9 +1540,24 @@ public sealed class LocalJobStorage : IJobStorage
 
     private static async Task<string> ComputeSha256Async(string filePath, CancellationToken cancellationToken)
     {
-        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-        var hash = await SHA256.HashDataAsync(fs, cancellationToken);
-        return Convert.ToHexStringLower(hash);
+        const int bufferSize = 1024 * 1024; // 1 MiB sequential chunks avoid 4 KiB async IOCP overhead on multi-GB .blend files
+        await using var fs = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize,
+            FileOptions.SequentialScan | FileOptions.Asynchronous);
+
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[bufferSize];
+        int bytesRead;
+        while ((bytesRead = await fs.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            hasher.AppendData(buffer, 0, bytesRead);
+        }
+
+        return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
     private static long CalculateDirectoryBytes(string path)

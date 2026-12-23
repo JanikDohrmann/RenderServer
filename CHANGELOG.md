@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Allowed manual retry of individual or all `Failed` tasks while a multi-node job is still `Running` or `Queued` (`JobService.RetryJobAsync`, `SqliteRenderTaskQueue.RequeueFailedTasksAsync`, and `JobDetail.razor`), keeping active sibling tasks untouched and preserving `Running` job state atomically under `_reservationLock`.
+
+### Fixed
+
+- Replaced 4 KiB default `SHA256.HashDataAsync(Stream)` reads with 1 MiB sequential `IncrementalHash` streaming in `LocalJobStorage` and `NodeSceneCache` to prevent multi-GB `.blend` verification during remote task claims from stalling under heavy local CPU load.
+
 ## [1.0.1] - 2026-12-23
 
 ### Added

@@ -60,7 +60,7 @@ public sealed class RenderJob
     public bool CanUpload => Status == RenderJobStatus.Draft;
     public bool CanEnqueue => Status == RenderJobStatus.Draft && ScenePackageType != ScenePackageType.None;
     public bool CanCancel => Status is RenderJobStatus.Validating or RenderJobStatus.Queued or RenderJobStatus.Running;
-    public bool CanRetry => Status == RenderJobStatus.Failed;
+    public bool CanRetry => Status is RenderJobStatus.Failed or RenderJobStatus.Running or RenderJobStatus.Queued;
     public bool CanDelete => Status is RenderJobStatus.Draft or RenderJobStatus.Completed or RenderJobStatus.Failed or RenderJobStatus.Cancelled;
 
     public int TotalRequestedFrameCount =>

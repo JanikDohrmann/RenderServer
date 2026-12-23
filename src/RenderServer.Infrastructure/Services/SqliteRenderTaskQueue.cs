@@ -1257,6 +1257,127 @@ public sealed partial class SqliteRenderTaskQueue : IRenderTaskQueue, INodeTaskC
         }
     }
 
+    public async Task RequeueFailedTasksAsync(
+        Guid jobId,
+        IReadOnlyCollection<Guid> taskIds,
+        IReadOnlyCollection<Guid> artifactIdsToRemove,
+        IReadOnlyCollection<Guid> verifiedArtifactIds,
+        CancellationToken cancellationToken)
+    {
+        JobLiveEventDto? liveEvent = null;
+
+        await _reservationLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
+            await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
+
+            var job = await db.Jobs
+                .AsSplitQuery()
+                .Include(j => j.Tasks)
+                .Include(j => j.Artifacts)
+                .FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken)
+                ?? throw new DomainNotFoundException($"Job '{jobId}' wurde nicht gefunden.");
+
+            if (!job.CanRetry)
+            {
+                throw new DomainConflictException($"Retry ist nur im Status 'Failed', 'Running' oder 'Queued' erlaubt (aktuell: '{job.Status}').");
+            }
+
+            var targetIdSet = taskIds.ToHashSet();
+            var retriedTasks = job.Tasks
+                .Where(t => targetIdSet.Contains(t.Id) && t.Status == RenderTaskStatus.Failed)
+                .ToList();
+
+            if (retriedTasks.Count == 0)
+            {
+                throw new DomainConflictException("Es gibt keine fehlgeschlagenen Tasks zum Wiederholen.");
+            }
+
+            var verifiedSet = verifiedArtifactIds.ToHashSet();
+            if (verifiedSet.Count > 0)
+            {
+                foreach (var art in job.Artifacts.Where(a => verifiedSet.Contains(a.Id) && a.IntegrityStatus == ArtifactIntegrityStatus.Unverified))
+                {
+                    art.IntegrityStatus = ArtifactIntegrityStatus.Valid;
+                    art.IntegrityError = null;
+                }
+            }
+
+            var removeSet = artifactIdsToRemove.ToHashSet();
+            if (removeSet.Count > 0)
+            {
+                var toRemove = job.Artifacts.Where(a => removeSet.Contains(a.Id)).ToList();
+                if (toRemove.Count > 0)
+                {
+                    db.Artifacts.RemoveRange(toRemove);
+                }
+            }
+
+            var now = DateTime.UtcNow;
+            foreach (var task in retriedTasks)
+            {
+                task.Status = RenderTaskStatus.Queued;
+                task.RetryCount = 0; // Reset automatic retry budget while preserving attempt history
+                task.LeaseRecoveryCount = 0; // Reset lease-recovery budget on manual retry
+                task.ActiveAttemptId = null;
+                task.CompletedAtUtc = null;
+                task.ErrorMessage = null;
+            }
+
+            var hasRunningTasks = job.Tasks.Any(t => t.Status == RenderTaskStatus.Running);
+            var targetStatus = hasRunningTasks ? RenderJobStatus.Running : RenderJobStatus.Queued;
+
+            job.ErrorMessage = null;
+            job.CompletedAtUtc = null;
+            if (targetStatus == RenderJobStatus.Queued && job.Status != RenderJobStatus.Queued)
+            {
+                job.QueuedAtUtc = now;
+            }
+
+            string eventReason;
+            if (job.Status != targetStatus)
+            {
+                eventReason = $"Manuelles Retry für {retriedTasks.Count} fehlgeschlagene(n) Task(s).";
+                var ev = job.RecordStatusChange(targetStatus, eventReason, now);
+                db.Events.Add(ev);
+            }
+            else
+            {
+                eventReason = $"Manuelles Retry für {retriedTasks.Count} fehlgeschlagene(n) Task(s) während aktivem Job.";
+                db.Events.Add(new JobEvent
+                {
+                    Id = Guid.NewGuid(),
+                    JobId = job.Id,
+                    Status = job.Status,
+                    Reason = eventReason,
+                    CreatedAtUtc = now
+                });
+            }
+
+            await db.SaveChangesAsync(cancellationToken);
+            await tx.CommitAsync(cancellationToken);
+
+            liveEvent = new JobLiveEventDto(
+                LiveEventTypes.StatusChanged,
+                job.Id,
+                null,
+                null,
+                now,
+                JobStatus: targetStatus.ToString(),
+                Message: eventReason);
+        }
+        finally
+        {
+            _reservationLock.Release();
+        }
+
+        if (liveEvent is not null)
+        {
+            await _progressReporter.PublishAsync(liveEvent, CancellationToken.None);
+        }
+    }
+
     private async Task UpdateJobStatusAfterTaskChangeAsync(
         RenderServerDbContext db,
         RenderJob job,
