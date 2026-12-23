@@ -1,0 +1,378 @@
+@page "/jobs/new"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = AuthPolicies.DashboardOnly)]
+@implements IDisposable
+@inject IJobService JobService
+@inject IBlenderProfileCatalog ProfileCatalog
+@inject AntiforgeryStateProvider AntiforgeryState
+@inject IJSRuntime JS
+@inject NavigationManager Navigation
+
+<h1>Neuer Render-Auftrag</h1>
+
+@if (!string.IsNullOrEmpty(_error))
+{
+    <div class="alert alert-error">@_error</div>
+}
+@if (!string.IsNullOrEmpty(_info))
+{
+    <div class="alert alert-ok">@_info</div>
+}
+
+@if (_createdJob is null)
+{
+    <div class="card">
+        <h2>1. Parameter &amp; Cycles-Einstellungen</h2>
+
+        @if (_profiles.Count == 0)
+        {
+            <div class="alert alert-warn">Keine verfügbaren Blender-Profile erkannt. Bitte unter „System“ prüfen.</div>
+        }
+
+        <div class="grid-2">
+            <div class="form-group">
+                <label>Auftragsname</label>
+                <input class="form-control" @bind="_name" placeholder="z. B. Produktshot_v03" />
+            </div>
+            <div class="form-group">
+                <label>Priorität (-100 bis +100)</label>
+                <input type="number" class="form-control" @bind="_priority" />
+            </div>
+            <div class="form-group">
+                <label>Blender-Profil</label>
+                <select class="form-control" @bind="_profileKey">
+                    @foreach (var p in _profiles)
+                    {
+                        <option value="@p.Key">@p.DisplayName (@p.DetectedVersion – @string.Join(", ", p.AvailableBackends)) [@p.Source]</option>
+                    }
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Cycles Compute-Device</label>
+                <select class="form-control" @bind="_computeDevice">
+                    <option value="Auto">Auto (GPU bevorzugt, CPU-Fallback)</option>
+                    <option value="GPU">GPU (kein CPU-Fallback)</option>
+                    <option value="OPTIX">OPTIX</option>
+                    <option value="CUDA">CUDA</option>
+                    <option value="HIP">HIP</option>
+                    <option value="ONEAPI">ONEAPI</option>
+                    <option value="CPU">CPU</option>
+                </select>
+            </div>
+        </div>
+
+        <div class="grid-4">
+            <div class="form-group">
+                <label>Start-Frame (ab 0)</label>
+                <input type="number" min="0" class="form-control" @bind="_frameStart" />
+            </div>
+            <div class="form-group">
+                <label>End-Frame</label>
+                <input type="number" min="0" class="form-control" @bind="_frameEnd" />
+            </div>
+            <div class="form-group">
+                <label>Schrittweite (Step)</label>
+                <input type="number" min="1" class="form-control" @bind="_frameStep" />
+            </div>
+            <div class="form-group">
+                <label>Chunk-Größe (Frames/Task)</label>
+                <input type="number" min="1" class="form-control" @bind="_chunkSize" />
+            </div>
+        </div>
+
+        <div class="grid-3">
+            <div class="form-group">
+                <label>Ausgabeformat</label>
+                <select class="form-control" @bind="_outputFormat" @bind:after="OnFormatChanged">
+                    <option value="PNG">PNG (Bild / Sequenz)</option>
+                    <option value="OPEN_EXR">OpenEXR (HDR / Sequenz)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Farbtiefe</label>
+                <select class="form-control" @bind="_colorDepth">
+                    @if (_outputFormat == "PNG")
+                    {
+                        <option value="8">8 Bit</option>
+                        <option value="16">16 Bit</option>
+                    }
+                    else
+                    {
+                        <option value="16">16 Bit (Half Float)</option>
+                        <option value="32">32 Bit (Full Float)</option>
+                    }
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Denoising (optional)</label>
+                <select class="form-control" @bind="_denoisingChoice">
+                    <option value="">Szenen-Standard</option>
+                    <option value="true">Aktivieren</option>
+                    <option value="false">Deaktivieren</option>
+                </select>
+            </div>
+        </div>
+
+        <div class="grid-4">
+            <div class="form-group">
+                <label>Samples Override (optional)</label>
+                <input type="number" min="1" class="form-control" @bind="_samplesOverride" placeholder="Szenenwert" />
+            </div>
+            <div class="form-group">
+                <label>Auflösung X (optional)</label>
+                <input type="number" min="1" class="form-control" @bind="_resXOverride" placeholder="Szenenwert" />
+            </div>
+            <div class="form-group">
+                <label>Auflösung Y (optional)</label>
+                <input type="number" min="1" class="form-control" @bind="_resYOverride" placeholder="Szenenwert" />
+            </div>
+            <div class="form-group">
+                <label>Skalierung % (optional)</label>
+                <input type="number" min="1" max="1000" class="form-control" @bind="_resPercentOverride" placeholder="z. B. 100" />
+            </div>
+        </div>
+
+        <button class="btn btn-primary" disabled="@(_busy || _profiles.Count == 0)" @onclick="CreateDraftAsync">
+            Entwurf anlegen &amp; weiter zum Upload
+        </button>
+    </div>
+}
+else
+{
+    <div class="card">
+        <h2>2. Szene hochladen &amp; einreihen – @_createdJob.Summary.Name</h2>
+        <p class="muted">
+            Die Datei wird direkt per HTTP-Stream an <code>/dashboard/jobs/@_createdJob.Summary.Id/scene</code> übertragen (nicht über den Blazor-Circuit).
+        </p>
+
+        <div class="upload-zone">
+            <input id="sceneFileInput" type="file" accept=".blend,.zip" class="form-control" style="max-width:460px; margin:0 auto 12px auto;" />
+            <div class="row-actions" style="justify-content:center;">
+                <button class="btn btn-primary" disabled="@_uploading" @onclick="UploadSceneAsync">
+                    @(_uploading ? $"Lädt hoch ({_uploadPercent}%)..." : "Szene hochladen (.blend / .zip)")
+                </button>
+                @if (_uploading)
+                {
+                    <button class="btn btn-danger btn-sm" @onclick="CancelUploadAsync">Upload abbrechen</button>
+                }
+            </div>
+
+            @if (_uploading || _uploadPercent > 0)
+            {
+                <div style="max-width:460px; margin:14px auto 0 auto;">
+                    <div class="progress-track">
+                        <div class="progress-fill" style="width:@($"{_uploadPercent}%")"></div>
+                    </div>
+                    <div class="muted" style="margin-top:4px;">@_uploadStatusText</div>
+                </div>
+            }
+        </div>
+
+        @if (_uploadResponse is not null)
+        {
+            <div style="margin-top:18px;">
+                <div class="form-group">
+                    <label>Hauptszene (.blend)</label>
+                    <select class="form-control" @bind="_selectedEntryBlend">
+                        @foreach (var candidate in _uploadResponse.SceneCandidates)
+                        {
+                            <option value="@candidate">@candidate</option>
+                        }
+                    </select>
+                </div>
+
+                <div class="row-actions">
+                    <button class="btn btn-primary" disabled="@_busy" @onclick="EnqueueAsync">
+                        Prüfen &amp; in Queue einreihen
+                    </button>
+                    <a class="btn" href="/jobs/@_createdJob.Summary.Id">Zur Detailansicht</a>
+                </div>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private List<BlenderProfileStatusDto> _profiles = [];
+    private string _name = string.Empty;
+    private int _priority;
+    private string _profileKey = string.Empty;
+    private string _computeDevice = "Auto";
+    private int _frameStart = 1;
+    private int _frameEnd = 1;
+    private int _frameStep = 1;
+    private int _chunkSize = 10;
+    private string _outputFormat = "PNG";
+    private int _colorDepth = 8;
+    private string _denoisingChoice = string.Empty;
+    private int? _samplesOverride;
+    private int? _resXOverride;
+    private int? _resYOverride;
+    private int? _resPercentOverride;
+
+    private JobDetailDto? _createdJob;
+    private UploadSceneResponse? _uploadResponse;
+    private string? _selectedEntryBlend;
+    private bool _busy;
+    private bool _uploading;
+    private int _uploadPercent;
+    private string _uploadStatusText = string.Empty;
+    private string? _error;
+    private string? _info;
+    private DotNetObjectReference<CreateJob>? _dotNetRef;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var all = await ProfileCatalog.GetAllProfilesAsync();
+        _profiles = all.Where(p => p.IsAvailable).ToList();
+        if (_profiles.Count > 0)
+        {
+            _profileKey = _profiles[0].Key;
+        }
+    }
+
+    private void OnFormatChanged()
+    {
+        _colorDepth = _outputFormat == "PNG" ? 8 : 16;
+    }
+
+    private async Task CreateDraftAsync()
+    {
+        _error = null;
+        _busy = true;
+        try
+        {
+            bool? denoising = _denoisingChoice switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => null
+            };
+
+            RenderOverridesDto? overrides = (_samplesOverride.HasValue || denoising.HasValue || _resXOverride.HasValue || _resYOverride.HasValue || _resPercentOverride.HasValue)
+                ? new RenderOverridesDto(_samplesOverride, denoising, _resXOverride, _resYOverride, _resPercentOverride)
+                : null;
+
+            _createdJob = await JobService.CreateJobAsync(new CreateJobRequest(
+                _name,
+                _priority,
+                _profileKey,
+                _computeDevice,
+                _frameStart,
+                _frameEnd,
+                _frameStep,
+                _chunkSize,
+                _outputFormat,
+                _colorDepth,
+                overrides));
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task UploadSceneAsync()
+    {
+        if (_createdJob is null)
+        {
+            return;
+        }
+
+        _error = null;
+        _info = null;
+        _uploading = true;
+        _uploadPercent = 0;
+        _uploadStatusText = "Übertragung gestartet...";
+
+        try
+        {
+            var token = AntiforgeryState.GetAntiforgeryToken()?.Value
+                        ?? throw new InvalidOperationException("Antiforgery-Token nicht verfügbar. Bitte Seite neu laden.");
+
+            _dotNetRef ??= DotNetObjectReference.Create(this);
+            // Fire-and-forget start decouples multi-GB LAN uploads from Blazor's 1-minute JS-Interop call timeout
+            await JS.InvokeVoidAsync(
+                "renderServerUpload.startUpload",
+                _createdJob.Summary.Id.ToString(),
+                "sceneFileInput",
+                null,
+                token,
+                _dotNetRef);
+        }
+        catch (Exception ex)
+        {
+            _uploading = false;
+            _error = ex.Message;
+        }
+    }
+
+    private async Task CancelUploadAsync()
+    {
+        if (_createdJob is not null)
+        {
+            await JS.InvokeVoidAsync("renderServerUpload.cancelUpload", _createdJob.Summary.Id.ToString());
+        }
+    }
+
+    [JSInvokable]
+    public Task OnUploadProgress(int percent, long loaded, long total)
+    {
+        _uploadPercent = percent;
+        _uploadStatusText = $"{percent}% ({loaded / (1024.0 * 1024.0):0.1} / {total / (1024.0 * 1024.0):0.1} MB)";
+        return InvokeAsync(StateHasChanged);
+    }
+
+    [JSInvokable]
+    public Task OnUploadCompleted(UploadSceneResponse response)
+    {
+        _uploading = false;
+        _uploadResponse = response;
+        _selectedEntryBlend = response.SelectedEntryBlend ?? response.SceneCandidates.FirstOrDefault();
+        _uploadPercent = 100;
+        _uploadStatusText = $"Upload abgeschlossen ({response.UploadedBytes / 1024.0:0.0} KB).";
+        _info = "Szene erfolgreich hochgeladen. Bitte Hauptszene bestätigen und einreihen.";
+        return InvokeAsync(StateHasChanged);
+    }
+
+    [JSInvokable]
+    public Task OnUploadFailed(string message)
+    {
+        _uploading = false;
+        _error = message;
+        return InvokeAsync(StateHasChanged);
+    }
+
+    private async Task EnqueueAsync()
+    {
+        if (_createdJob is null)
+        {
+            return;
+        }
+
+        _error = null;
+        _busy = true;
+        try
+        {
+            await JobService.EnqueueJobAsync(_createdJob.Summary.Id, new EnqueueJobRequest(_selectedEntryBlend));
+            Navigation.NavigateTo($"/jobs/{_createdJob.Summary.Id}");
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        _dotNetRef?.Dispose();
+    }
+}

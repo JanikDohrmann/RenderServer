@@ -1,0 +1,478 @@
+@page "/jobs/{Id:guid}"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = AuthPolicies.DashboardOnly)]
+@implements IAsyncDisposable
+@inject IJobService JobService
+@inject IRenderProgressReporter ProgressReporter
+@inject NavigationManager Navigation
+
+@if (_job is null)
+{
+    <div class="card">
+        <p class="muted">@(_error ?? "Lade Job-Details...")</p>
+    </div>
+}
+else
+{
+    var s = _job.Summary;
+    var displayPct = _liveProgress ?? s.ProgressPercent;
+
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px;">
+        <div>
+            <h1 style="margin:0;">@s.Name</h1>
+            <div class="muted mono" style="margin-top:4px;">ID: @s.Id | Szene: @(_job.SceneEntryRelativePath ?? "—")</div>
+        </div>
+        <div class="row-actions">
+            <span class="badge @GetBadgeClass(s.Status)">@s.Status</span>
+            @if (s.Status is "Queued" or "Running")
+            {
+                <button class="btn btn-danger btn-sm" @onclick="CancelAsync">Abbrechen</button>
+            }
+            @if (s.Status == "Failed")
+            {
+                <button class="btn btn-primary btn-sm" @onclick="() => RetryAsync(null)">Alle fehlgeschlagenen Tasks wiederholen</button>
+            }
+            @if (_job.Artifacts.Count > 0)
+            {
+                <a class="btn btn-primary btn-sm" href="/dashboard/jobs/@s.Id/artifacts/download" target="_blank">Alle als ZIP (@_job.Artifacts.Count)</a>
+            }
+            @if (s.Status is "Draft" or "Completed" or "Failed" or "Cancelled")
+            {
+                <button class="btn btn-danger btn-sm" @onclick="DeleteAsync">Löschen</button>
+            }
+        </div>
+    </div>
+
+    @if (!string.IsNullOrEmpty(_error))
+    {
+        <div class="alert alert-error">@_error</div>
+    }
+
+    @if (!string.IsNullOrEmpty(s.ErrorMessage))
+    {
+        <div class="alert alert-error"><strong>Fehler:</strong> @s.ErrorMessage</div>
+    }
+
+    @if (_job.MissingAssets.Count > 0)
+    {
+        <div class="alert alert-warn">
+            <strong>Fehlende externe Ressourcen:</strong>
+            <ul style="margin:6px 0 0 18px;">
+                @foreach (var item in _job.MissingAssets)
+                {
+                    <li class="mono">@item</li>
+                }
+            </ul>
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_job.DeviceFallbackReason))
+    {
+        <div class="alert alert-info"><strong>Hinweis zum CPU-Fallback:</strong> @_job.DeviceFallbackReason</div>
+    }
+
+    @if (_job.HasPartialResults)
+    {
+        <div class="alert alert-warn">
+            <strong>Teilergebnisse:</strong> Es liegen @_job.Artifacts.Count von @s.TotalFrames angeforderten Frames vor.
+        </div>
+    }
+
+    <div class="card">
+        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+            <strong>Gesamtfortschritt: @displayPct.ToString("0.0") %</strong>
+            <span class="muted">@(_liveDetail ?? $"{s.CompletedFrames} / {s.TotalFrames} Frames veröffentlicht")</span>
+        </div>
+        <div class="progress-track">
+            <div class="progress-fill" style="width:@($"{displayPct:0.#}%")"></div>
+        </div>
+
+        <div class="grid-4" style="margin-top:16px;">
+            <div class="stat-box">
+                <div class="stat-label">Blender</div>
+                <div class="stat-value" style="font-size:1.05rem;">@(s.BlenderVersion ?? s.BlenderProfileKey)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Gerät / Backend</div>
+                <div class="stat-value" style="font-size:1.05rem;">@(s.ResolvedBackend ?? s.ComputeDevice)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Frames / Format</div>
+                <div class="stat-value" style="font-size:1.05rem;">@s.FrameStart..@s.FrameEnd · @s.OutputFormat (@s.ColorDepth-bit)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Upload-Größe</div>
+                <div class="stat-value" style="font-size:1.05rem;">@((_job.UploadedBytes / (1024.0 * 1024.0)).ToString("F2")) MB</div>
+            </div>
+        </div>
+
+        <div class="grid-4" style="margin-top:12px;">
+            <div class="stat-box">
+                <div class="stat-label">Erstellt</div>
+                <div class="stat-value mono" style="font-size:0.95rem;" title="@FormatUtcTooltip(s.CreatedAtUtc)">@FormatLocalTimestamp(s.CreatedAtUtc)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Startzeit</div>
+                <div class="stat-value mono" style="font-size:0.95rem;" title="@FormatUtcTooltip(s.StartedAtUtc)">@FormatLocalTimestamp(s.StartedAtUtc)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Endzeit</div>
+                <div class="stat-value mono" style="font-size:0.95rem;" title="@FormatUtcTooltip(s.CompletedAtUtc)">@FormatLocalTimestamp(s.CompletedAtUtc)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Dauer</div>
+                <div class="stat-value mono" style="font-size:0.95rem;">
+                    @if (s.StartedAtUtc.HasValue && !s.CompletedAtUtc.HasValue && s.Status is "Running" or "Cancelling")
+                    {
+                        @($"{FormatDuration(s.StartedAtUtc, DateTime.UtcNow)} (läuft)")
+                    }
+                    else
+                    {
+                        @FormatDuration(s.StartedAtUtc, s.CompletedAtUtc)
+                    }
+                </div>
+            </div>
+        </div>
+    </div>
+
+    @if (_job.Artifacts.Count > 0)
+    {
+        <div class="card">
+            <h2>Gerenderte Frames (@_job.Artifacts.Count)</h2>
+            <div class="gallery">
+                @foreach (var art in _job.Artifacts)
+                {
+                    <div class="frame-card">
+                        @if (art.IntegrityStatus != "Valid")
+                        {
+                            <div style="height:135px; display:flex; align-items:center; justify-content:center; background:#231214; color:#fca5a5; padding:8px; text-align:center;">
+                                Blockiert (@art.IntegrityStatus)
+                            </div>
+                        }
+                        else if (art.HasPreview)
+                        {
+                            <a href="/dashboard/jobs/@s.Id/artifacts/@art.Id" target="_blank">
+                                <img src="/dashboard/jobs/@s.Id/artifacts/@art.Id/preview" alt="Frame @art.FrameNumber" loading="lazy" />
+                            </a>
+                        }
+                        else
+                        {
+                            <div style="height:135px; display:flex; align-items:center; justify-content:center; background:#090b0f;" class="muted">
+                                Keine Vorschau
+                            </div>
+                        }
+                        <div class="frame-card-body">
+                            <div><strong>Frame @art.FrameNumber</strong> <span class="muted">(@art.Width×@art.Height)</span></div>
+                            <div class="muted">@((art.SizeBytes / 1024.0).ToString("0.1")) KB · @art.Sha256[..10]…</div>
+                            @if (art.IntegrityStatus == "Valid")
+                            {
+                                <a class="btn btn-sm" href="/dashboard/jobs/@s.Id/artifacts/@art.Id" target="_blank">Original laden</a>
+                            }
+                            else
+                            {
+                                <span class="badge badge-failed">@art.IntegrityStatus</span>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    }
+
+    <div class="card">
+        <h2>Tasks &amp; Versuche (@_job.Tasks.Count)</h2>
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>Frames</th>
+                    <th>Status</th>
+                    <th>Versuche</th>
+                    <th>Start / Ende</th>
+                    <th>Dauer</th>
+                    <th>Fortschritt</th>
+                    <th>Fehler / Aktion</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var task in _job.Tasks)
+                {
+                    <tr>
+                        <td>@task.SequenceNumber</td>
+                        <td class="mono">@string.Join(", ", task.FrameNumbers)</td>
+                        <td><span class="badge @GetBadgeClass(task.Status)">@task.Status</span></td>
+                        <td>
+                            @task.Attempts.Count (Retries: @task.RetryCount@if (task.LeaseRecoveryCount > 0) { <text>, Lease-Rec: @task.LeaseRecoveryCount</text> })
+                            @if (task.Attempts.FirstOrDefault() is { NodeName: { Length: > 0 } nodeName })
+                            {
+                                <div class="muted">Node: @nodeName</div>
+                            }
+                        </td>
+                        <td class="mono muted" style="white-space:nowrap; font-size:0.85rem;">
+                            <div title="@FormatUtcTooltip(task.StartedAtUtc)">Start: @FormatLocalTimestamp(task.StartedAtUtc)</div>
+                            <div title="@FormatUtcTooltip(task.CompletedAtUtc)">Ende: @FormatLocalTimestamp(task.CompletedAtUtc)</div>
+                        </td>
+                        <td class="mono" style="white-space:nowrap;">@FormatDuration(task.StartedAtUtc, task.CompletedAtUtc)</td>
+                        <td class="mono">@task.ProgressPercent.ToString("0.0") %</td>
+                        <td>
+                            @if (!string.IsNullOrWhiteSpace(task.ErrorMessage))
+                            {
+                                <div class="muted" style="color:#fca5a5;">@task.ErrorMessage</div>
+                            }
+                            @if (s.Status == "Failed" && task.Status == "Failed")
+                            {
+                                <button class="btn btn-sm" style="margin-top:4px;" @onclick="() => RetryAsync([task.Id])">Nur diesen Task wiederholen</button>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <h2 style="margin:0;">Blender-Logs</h2>
+            <div class="row-actions">
+                <select class="form-control" style="width:160px;" @bind="_logFilter">
+                    <option value="all">Alle Zeilen</option>
+                    <option value="warn">Warnungen &amp; Fehler</option>
+                    <option value="err">Nur Fehler ([ERR])</option>
+                </select>
+                <button class="btn btn-sm" @onclick="LoadLogsAsync">Logs neu laden</button>
+            </div>
+        </div>
+        <div class="log-box">@GetFilteredLogs()</div>
+    </div>
+
+    <div class="card">
+        <h2>Statusverlauf</h2>
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>Zeit (UTC)</th>
+                    <th>Status</th>
+                    <th>Grund</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var ev in _job.Events)
+                {
+                    <tr>
+                        <td class="mono muted">@ev.CreatedAtUtc.ToString("yyyy-MM-dd HH:mm:ss")</td>
+                        <td><span class="badge @GetBadgeClass(ev.Status)">@ev.Status</span></td>
+                        <td>@ev.Reason</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+
+    private JobDetailDto? _job;
+    private string? _error;
+    private double? _liveProgress;
+    private string? _liveDetail;
+    private readonly List<string> _logLines = [];
+    private string _logFilter = "all";
+    private CancellationTokenSource? _cts;
+    private Task? _listenerTask;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadDetailAsync();
+        await LoadLogsAsync();
+        _cts = new CancellationTokenSource();
+        _listenerTask = ListenEventsAsync(_cts.Token);
+    }
+
+    private async Task LoadDetailAsync()
+    {
+        try
+        {
+            _error = null;
+            _job = await JobService.GetJobDetailAsync(Id);
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private async Task LoadLogsAsync()
+    {
+        try
+        {
+            var raw = await JobService.GetLogsAsync(Id);
+            _logLines.Clear();
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                _logLines.AddRange(raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+            }
+        }
+        catch { }
+    }
+
+    private async Task ListenEventsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var ev in ProgressReporter.SubscribeToJobAsync(Id, ct))
+            {
+                if (ev.EventType == LiveEventTypes.Log && !string.IsNullOrWhiteSpace(ev.LogLine))
+                {
+                    _logLines.Add(ev.LogLine);
+                    if (_logLines.Count > 1500)
+                    {
+                        _logLines.RemoveAt(0);
+                    }
+
+                    await InvokeAsync(StateHasChanged);
+                }
+                else if (ev.EventType == LiveEventTypes.Progress)
+                {
+                    _liveProgress = ev.JobProgressPercent;
+                    if (ev.FrameNumber.HasValue && ev.CurrentSample.HasValue && ev.TotalSamples.HasValue)
+                    {
+                        _liveDetail = $"Frame {ev.FrameNumber} – Sample {ev.CurrentSample}/{ev.TotalSamples}";
+                    }
+
+                    await InvokeAsync(StateHasChanged);
+                }
+                else
+                {
+                    await InvokeAsync(async () =>
+                    {
+                        _liveProgress = null;
+                        await LoadDetailAsync();
+                        StateHasChanged();
+                    });
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private string GetFilteredLogs()
+    {
+        if (_logLines.Count == 0)
+        {
+            return "(noch keine Logausgaben)";
+        }
+
+        IEnumerable<string> filtered = _logFilter switch
+        {
+            "err" => _logLines.Where(l => l.Contains("[ERR]", StringComparison.OrdinalIgnoreCase) || l.Contains("Error", StringComparison.OrdinalIgnoreCase)),
+            "warn" => _logLines.Where(l => l.Contains("[ERR]", StringComparison.OrdinalIgnoreCase) || l.Contains("Warn", StringComparison.OrdinalIgnoreCase) || l.Contains("Error", StringComparison.OrdinalIgnoreCase)),
+            _ => _logLines
+        };
+
+        return string.Join(Environment.NewLine, filtered.TakeLast(500));
+    }
+
+    private async Task CancelAsync()
+    {
+        try
+        {
+            await JobService.CancelJobAsync(Id, "Abbruch über Dashboard.");
+            await LoadDetailAsync();
+        }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    private async Task RetryAsync(IReadOnlyList<Guid>? taskIds)
+    {
+        try
+        {
+            await JobService.RetryJobAsync(Id, new RetryJobRequest(taskIds));
+            await LoadDetailAsync();
+        }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    private async Task DeleteAsync()
+    {
+        try
+        {
+            await JobService.DeleteJobAsync(Id);
+            Navigation.NavigateTo("/");
+        }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is not null)
+        {
+            await _cts.CancelAsync();
+            _cts.Dispose();
+        }
+
+        if (_listenerTask is not null)
+        {
+            try { await _listenerTask; } catch { }
+        }
+    }
+
+    private static string FormatLocalTimestamp(DateTime? utc)
+    {
+        if (!utc.HasValue)
+        {
+            return "—";
+        }
+
+        return DateTime.SpecifyKind(utc.Value, DateTimeKind.Utc)
+            .ToLocalTime()
+            .ToString("dd.MM.yyyy HH:mm:ss");
+    }
+
+    private static string FormatUtcTooltip(DateTime? utc) =>
+        utc.HasValue ? $"UTC: {utc.Value:yyyy-MM-dd HH:mm:ss}" : "Nicht vorhanden";
+
+    private static string FormatDuration(DateTime? startUtc, DateTime? endUtc)
+    {
+        if (!startUtc.HasValue || !endUtc.HasValue)
+        {
+            return "—";
+        }
+
+        var duration = endUtc.Value - startUtc.Value;
+        if (duration < TimeSpan.Zero)
+        {
+            duration = TimeSpan.Zero;
+        }
+
+        if (duration.TotalDays >= 1)
+        {
+            return $"{(int)duration.TotalDays}d {duration.Hours:D2}h {duration.Minutes:D2}m {duration.Seconds:D2}s";
+        }
+
+        if (duration.TotalHours >= 1)
+        {
+            return $"{(int)duration.TotalHours}h {duration.Minutes:D2}m {duration.Seconds:D2}s";
+        }
+
+        if (duration.TotalMinutes >= 1)
+        {
+            return $"{duration.Minutes}m {duration.Seconds:D2}s";
+        }
+
+        return duration.TotalSeconds < 10
+            ? $"{duration.TotalSeconds:0.0}s"
+            : $"{(int)Math.Round(duration.TotalSeconds)}s";
+    }
+
+    private static string GetBadgeClass(string status) => status.ToLowerInvariant() switch
+    {
+        "running" => "badge-running",
+        "queued" => "badge-queued",
+        "validating" => "badge-validating",
+        "completed" => "badge-completed",
+        "failed" => "badge-failed",
+        "cancelled" or "cancelling" => "badge-cancelled",
+        _ => "badge-draft"
+    };
+}

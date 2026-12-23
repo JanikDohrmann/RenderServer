@@ -1,0 +1,10 @@
+root = true
+
+[*.cs]
+# Allow underscores in xUnit test method names
+dotnet_diagnostic.CA1707.severity = none
+# Allow IRenderTaskQueue / IJobValidationQueue names specified in CONCEPT.md
+dotnet_diagnostic.CA1711.severity = none
+# Standard ILogger extension calls are clear and sufficient outside hot inner loops
+dotnet_diagnostic.CA1848.severity = none
+dotnet_diagnostic.CA1873.severity = none

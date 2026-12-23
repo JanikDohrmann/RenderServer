@@ -1,0 +1,38 @@
+# Build & IDE
+bin/
+obj/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+*.trx
+*.coverage
+.DS_Store
+Thumbs.db
+
+# Runtime data, SQLite databases & backups
+data/
+work/
+cache/
+*.db
+*.db-shm
+*.db-wal
+*.bak
+*.log
+
+# Secrets, credentials & certificates
+secrets/
+certs/
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+*.dat
+appsettings.Local.json
+appsettings.*.Local.json
+appsettings.Production.json

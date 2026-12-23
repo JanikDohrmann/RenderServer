@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RenderServer.Execution</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RenderServer.Application\RenderServer.Application.csproj" />
+    <ProjectReference Include="..\RenderServer.Contracts\RenderServer.Contracts.csproj" />
+    <ProjectReference Include="..\RenderServer.Domain\RenderServer.Domain.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <PackageReference Include="ZstdSharp.Port" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="Blender\Scripts\render_override.py" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+<Router AppAssembly="typeof(Program).Assembly">
+    <Found Context="routeData">
+        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(MainLayout)">
+            <NotAuthorized>
+                <RedirectToLogin />
+            </NotAuthorized>
+        </AuthorizeRouteView>
+    </Found>
+    <NotFound>
+        <LayoutView Layout="typeof(MainLayout)">
+            <div class="card">
+                <h1>Seite nicht gefunden</h1>
+                <p class="muted">Die angeforderte Ansicht existiert nicht.</p>
+                <a class="btn btn-primary" href="/">Zur Queue</a>
+            </div>
+        </LayoutView>
+    </NotFound>
+</Router>

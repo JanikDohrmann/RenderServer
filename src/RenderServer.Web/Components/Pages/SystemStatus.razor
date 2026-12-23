@@ -1,0 +1,214 @@
+@page "/system"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = AuthPolicies.DashboardOnly)]
+@inject IJobService JobService
+@inject ISecretStore SecretStore
+
+<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px;">
+    <h1 style="margin:0;">System, Speicher &amp; API-Keys</h1>
+    <button class="btn btn-sm" disabled="@_busy" @onclick="() => LoadAsync(refreshProfiles: true)">
+        @(_busy ? "Prüfe Profile..." : "Blender-Profile neu prüfen")
+    </button>
+</div>
+
+@if (!string.IsNullOrEmpty(_message))
+{
+    <div class="alert alert-ok">@_message</div>
+}
+@if (!string.IsNullOrEmpty(_error))
+{
+    <div class="alert alert-error">@_error</div>
+}
+
+@if (_status is not null)
+{
+    <div class="card">
+        <h2>Speicher &amp; Auslastung</h2>
+        <div class="grid-4">
+            <div class="stat-box">
+                <div class="stat-label">Aktive / Wartende Tasks</div>
+                <div class="stat-value">@_status.ActiveTaskCount / @_status.QueuedTaskCount</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Freier Speicher</div>
+                <div class="stat-value">@FormatGb(_status.Storage.FreeBytes)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Belegt durch Jobs</div>
+                <div class="stat-value">@FormatGb(_status.Storage.UsedByJobsBytes)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Bereinigbare Jobs (&gt; @_status.Storage.RetentionDays Tage)</div>
+                <div class="stat-value">@_status.Storage.EligibleCleanupJobCount</div>
+            </div>
+        </div>
+        <div class="row-actions" style="margin-top:14px;">
+            <span class="muted mono">Pfad: @_status.Storage.RootPath · Mindestreserve: @FormatGb(_status.Storage.MinFreeBytes)</span>
+            <button class="btn btn-sm" style="margin-left:auto;" disabled="@_busy" @onclick="RunCleanupAsync">
+                Bereinigung jetzt ausführen
+            </button>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Konfigurierte Blender-Profile</h2>
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>Profil</th>
+                    <th>Status</th>
+                    <th>Erkannte Version</th>
+                    <th>Backends / Geräte</th>
+                    <th>Pfad</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var p in _status.BlenderProfiles)
+                {
+                    <tr>
+                        <td><strong>@p.DisplayName</strong> <span class="muted">(@p.Key)</span></td>
+                        <td>
+                            <span class="badge @(p.IsAvailable ? "badge-completed" : "badge-failed")">
+                                @(p.IsAvailable ? "Verfügbar" : "Fehlt / Fehler")
+                            </span>
+                        </td>
+                        <td class="mono">@(p.DetectedVersion ?? "—")</td>
+                        <td>
+                            @if (p.IsAvailable)
+                            {
+                                <div>@string.Join(", ", p.AvailableBackends)</div>
+                                <div class="muted">@string.Join(" · ", p.Devices.Select(d => d.Name))</div>
+                            }
+                            else
+                            {
+                                <span style="color:#fca5a5;">@p.ErrorMessage</span>
+                            }
+                        </td>
+                        <td class="mono muted">@p.ExecutablePath</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+<div class="card">
+    <h2>REST-API-Keys (Header: <code>X-Api-Key</code>)</h2>
+
+    @if (!string.IsNullOrEmpty(_newlyCreatedPlaintextKey))
+    {
+        <div class="alert alert-warn">
+            <strong>Neuer API-Key (wird nur einmal angezeigt!):</strong><br />
+            <code class="mono" style="user-select:all;">@_newlyCreatedPlaintextKey</code>
+        </div>
+    }
+
+    <div class="row-actions" style="margin-bottom:14px;">
+        <input class="form-control" style="max-width:260px;" placeholder="Client-Name (z. B. Workstation-01)" @bind="_newClientName" />
+        <button class="btn btn-primary btn-sm" @onclick="CreateApiKeyAsync">API-Key erzeugen</button>
+    </div>
+
+    <table class="table">
+        <thead>
+            <tr>
+                <th>Key-ID</th>
+                <th>Client</th>
+                <th>Status</th>
+                <th>Erstellt (UTC)</th>
+                <th>Aktion</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var k in _apiKeys)
+            {
+                <tr>
+                    <td class="mono">@k.KeyId</td>
+                    <td>@k.ClientName</td>
+                    <td>
+                        <span class="badge @(k.Revoked ? "badge-failed" : "badge-completed")">
+                            @(k.Revoked ? "Widerrufen" : "Aktiv")
+                        </span>
+                    </td>
+                    <td class="muted">@k.CreatedAtUtc.ToString("yyyy-MM-dd HH:mm")</td>
+                    <td>
+                        @if (!k.Revoked)
+                        {
+                            <button class="btn btn-danger btn-sm" @onclick="() => RevokeApiKeyAsync(k.KeyId)">Widerrufen</button>
+                        }
+                    </td>
+                </tr>
+            }
+        </tbody>
+    </table>
+</div>
+
+@code {
+    private SystemStatusDto? _status;
+    private IReadOnlyList<(string KeyId, string ClientName, bool Revoked, DateTime CreatedAtUtc)> _apiKeys = [];
+    private string _newClientName = string.Empty;
+    private string? _newlyCreatedPlaintextKey;
+    private string? _message;
+    private string? _error;
+    private bool _busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadAsync(refreshProfiles: false);
+    }
+
+    private async Task LoadAsync(bool refreshProfiles)
+    {
+        _busy = true;
+        _error = null;
+        try
+        {
+            _status = await JobService.GetSystemStatusAsync(refreshProfiles);
+            _apiKeys = SecretStore.ListApiKeys();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task RunCleanupAsync()
+    {
+        _busy = true;
+        _error = null;
+        try
+        {
+            var res = await JobService.RunCleanupAsync(manual: true);
+            _message = $"Bereinigung abgeschlossen: {res.DeletedJobCount} Job(s) gelöscht ({res.FreedBytes / (1024.0 * 1024.0):0.1} MB freigegeben).";
+            await LoadAsync(refreshProfiles: false);
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task CreateApiKeyAsync()
+    {
+        _error = null;
+        var (_, plaintext) = await SecretStore.CreateApiKeyAsync(string.IsNullOrWhiteSpace(_newClientName) ? "LAN-Client" : _newClientName);
+        _newlyCreatedPlaintextKey = plaintext;
+        _newClientName = string.Empty;
+        _apiKeys = SecretStore.ListApiKeys();
+    }
+
+    private async Task RevokeApiKeyAsync(string keyId)
+    {
+        await SecretStore.RevokeApiKeyAsync(keyId);
+        _apiKeys = SecretStore.ListApiKeys();
+    }
+
+    private static string FormatGb(long bytes) => $"{bytes / (1024.0 * 1024.0 * 1024.0):0.2} GB";
+}

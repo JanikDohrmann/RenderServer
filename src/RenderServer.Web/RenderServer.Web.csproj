@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RootNamespace>RenderServer.Web</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RenderServer.Application\RenderServer.Application.csproj" />
+    <ProjectReference Include="..\RenderServer.Contracts\RenderServer.Contracts.csproj" />
+    <ProjectReference Include="..\RenderServer.Domain\RenderServer.Domain.csproj" />
+    <ProjectReference Include="..\RenderServer.Infrastructure\RenderServer.Infrastructure.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
+    <PackageReference Include="Scalar.AspNetCore" />
+  </ItemGroup>
+</Project>

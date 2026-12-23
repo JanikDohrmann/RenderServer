@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RenderServer.Contracts/RenderServer.Contracts.csproj" />
+    <Project Path="src/RenderServer.Domain/RenderServer.Domain.csproj" />
+    <Project Path="src/RenderServer.Application/RenderServer.Application.csproj" />
+    <Project Path="src/RenderServer.Execution/RenderServer.Execution.csproj" />
+    <Project Path="src/RenderServer.Infrastructure/RenderServer.Infrastructure.csproj" />
+    <Project Path="src/RenderServer.Web/RenderServer.Web.csproj" />
+    <Project Path="src/RenderServer.NodeAgent/RenderServer.NodeAgent.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RenderServer.UnitTests/RenderServer.UnitTests.csproj" />
+    <Project Path="tests/RenderServer.IntegrationTests/RenderServer.IntegrationTests.csproj" />
+  </Folder>
+</Solution>

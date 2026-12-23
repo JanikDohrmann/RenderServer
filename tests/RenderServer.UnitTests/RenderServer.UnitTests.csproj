@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RenderServer.UnitTests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\RenderServer.Application\RenderServer.Application.csproj" />
+    <ProjectReference Include="..\..\src\RenderServer.Contracts\RenderServer.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\RenderServer.Domain\RenderServer.Domain.csproj" />
+    <ProjectReference Include="..\..\src\RenderServer.Execution\RenderServer.Execution.csproj" />
+    <ProjectReference Include="..\..\src\RenderServer.Infrastructure\RenderServer.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\RenderServer.NodeAgent\RenderServer.NodeAgent.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

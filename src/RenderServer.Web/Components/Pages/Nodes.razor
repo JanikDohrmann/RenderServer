@@ -1,0 +1,254 @@
+@page "/nodes"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = AuthPolicies.DashboardOnly)]
+@inject INodeRegistryService NodeRegistry
+@inject NavigationManager Navigation
+
+<h1>Render-Nodes (Multi-Node Farm)</h1>
+
+@if (!string.IsNullOrEmpty(_error))
+{
+    <div class="alert alert-error">@_error</div>
+}
+@if (!string.IsNullOrEmpty(_info))
+{
+    <div class="alert alert-ok">@_info</div>
+}
+
+@if (_createdToken is not null)
+{
+    <div class="card" style="border-color:#22c55e;">
+        <h2>Neues Node-Token für „@_createdToken.NodeName“ (wird nur einmal angezeigt)</h2>
+        <div class="mono" style="padding:10px; background:#090b0f; border-radius:6px; word-break:break-all; margin:8px 0;">
+            @_createdToken.PlaintextToken
+        </div>
+        <div class="muted" style="margin-bottom:8px;">Einrichtung auf dem Render-Node:</div>
+        <div class="mono" style="padding:10px; background:#090b0f; border-radius:6px; word-break:break-all;">
+            dotnet RenderServer.NodeAgent.dll --setup-token @_createdToken.PlaintextToken
+        </div>
+        <div style="margin-top:10px;">
+            <button class="btn btn-sm" @onclick="() => _createdToken = null">Schließen</button>
+        </div>
+    </div>
+}
+
+<div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <h2 style="margin:0;">Registrierte Nodes (@_nodes.Count)</h2>
+        <button class="btn btn-sm" @onclick="RefreshAsync" disabled="@_busy">Aktualisieren</button>
+    </div>
+
+    @if (_nodes.Count == 0)
+    {
+        <p class="muted" style="margin-top:12px;">Noch keine Remote-Render-Nodes angelegt. Unten ein Node-Token erstellen, um einen weiteren Rechner anzubinden.</p>
+    }
+    else
+    {
+        <table class="table" style="margin-top:12px;">
+            <thead>
+                <tr>
+                    <th>Node</th>
+                    <th>Verbindung / Modus</th>
+                    <th>Slots &amp; Aktivität</th>
+                    <th>Blender-Profile &amp; Backends</th>
+                    <th>Letzter Heartbeat</th>
+                    <th>Aktionen</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var node in _nodes)
+                {
+                    <tr>
+                        <td>
+                            <strong>@node.Name</strong>
+                            @if (!string.IsNullOrWhiteSpace(node.HostName))
+                            {
+                                <div class="muted">@node.HostName · @node.OperatingSystem</div>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(node.DrainReason))
+                            {
+                                <div class="muted" style="color:#fbbf24;">Grund: @node.DrainReason</div>
+                            }
+                        </td>
+                        <td>
+                            <span class="badge @(node.Connectivity == "Online" ? "badge-completed" : "badge-failed")">@node.Connectivity</span>
+                            <span class="badge @(node.SchedulingMode == "Enabled" ? "badge-running" : node.SchedulingMode == "Draining" ? "badge-queued" : "badge-cancelled")" style="margin-left:4px;">@node.SchedulingMode</span>
+                        </td>
+                        <td class="mono">
+                            @(node.ActiveRenderAttempts + node.ActiveValidationAttempts) / @node.MaxConcurrentTasks
+                            @if (!string.IsNullOrWhiteSpace(node.CurrentJobName))
+                            {
+                                <div class="muted">@node.CurrentJobName @(node.CurrentFrame.HasValue ? $"(Frame {node.CurrentFrame})" : "")</div>
+                            }
+                        </td>
+                        <td>
+                            @if (node.Capabilities.Profiles.Count == 0)
+                            {
+                                <span class="muted">Noch nicht gemeldet</span>
+                            }
+                            else
+                            {
+                                @foreach (var p in node.Capabilities.Profiles)
+                                {
+                                    <div class="mono" style="font-size:0.85rem;">
+                                        @p.Key (@p.DetectedVersion): @string.Join(", ", p.AvailableBackends)
+                                    </div>
+                                }
+                            }
+                        </td>
+                        <td class="mono">@node.LastHeartbeatAtUtc.ToLocalTime().ToString("HH:mm:ss")</td>
+                        <td style="display:flex; gap:6px; flex-wrap:wrap;">
+                            @if (node.SchedulingMode != "Draining")
+                            {
+                                <button class="btn btn-sm" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Draining)" disabled="@_busy">Drain</button>
+                            }
+                            @if (node.SchedulingMode != "Enabled")
+                            {
+                                <button class="btn btn-sm btn-primary" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Enabled)" disabled="@_busy">Aktivieren</button>
+                            }
+                            @if (node.SchedulingMode != "Disabled")
+                            {
+                                <button class="btn btn-sm" @onclick="() => SetModeAsync(node.Id, NodeSchedulingMode.Disabled)" disabled="@_busy">Sperren</button>
+                            }
+                            <button class="btn btn-sm" @onclick="() => RotateTokenAsync(node.Id)" disabled="@_busy">Token rotieren</button>
+                            @if (node.ActiveRenderAttempts + node.ActiveValidationAttempts == 0)
+                            {
+                                <button class="btn btn-sm btn-danger" @onclick="() => DeleteNodeAsync(node.Id)" disabled="@_busy">Entfernen</button>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+</div>
+
+<div class="card">
+    <h2>Neuen Render-Node anbinden</h2>
+    <div class="grid-2">
+        <div class="form-group">
+            <label>Node-Name (eindeutig)</label>
+            <input class="form-control" @bind="_newNodeName" placeholder="z. B. workstation-rtx4090" />
+        </div>
+        <div class="form-group">
+            <label>Maximale parallele Slots</label>
+            <input type="number" min="1" max="16" class="form-control" @bind="_newNodeSlots" />
+        </div>
+    </div>
+    <button class="btn btn-primary" @onclick="CreateNodeAsync" disabled="@_busy">Node &amp; Token erstellen</button>
+</div>
+
+@code {
+    private IReadOnlyList<RenderNodeSummaryDto> _nodes = [];
+    private CreateNodeTokenResponse? _createdToken;
+    private string _newNodeName = string.Empty;
+    private int _newNodeSlots = 1;
+    private bool _busy;
+    private string? _error;
+    private string? _info;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        _error = null;
+        try
+        {
+            _nodes = await NodeRegistry.ListNodesAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private async Task CreateNodeAsync()
+    {
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            _createdToken = await NodeRegistry.CreateNodeTokenAsync(_newNodeName, _newNodeSlots);
+            _newNodeName = string.Empty;
+            _newNodeSlots = 1;
+            _info = $"Node '{_createdToken.NodeName}' erfolgreich angelegt.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task SetModeAsync(Guid nodeId, NodeSchedulingMode mode)
+    {
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            var reason = mode == NodeSchedulingMode.Draining ? "Manuell über Dashboard pausiert (Drain)." : null;
+            await NodeRegistry.UpdateSchedulingModeAsync(nodeId, mode, reason);
+            _info = $"SchedulingMode auf '{mode}' geändert.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task RotateTokenAsync(Guid nodeId)
+    {
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            _createdToken = await NodeRegistry.RotateNodeTokenAsync(nodeId);
+            _info = $"Token für '{_createdToken.NodeName}' rotiert; altes Token ist sofort ungültig.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task DeleteNodeAsync(Guid nodeId)
+    {
+        _error = null;
+        _info = null;
+        _busy = true;
+        try
+        {
+            await NodeRegistry.DeleteNodeAsync(nodeId);
+            _info = "Node entfernt und Token widerrufen.";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+}

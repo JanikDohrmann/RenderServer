@@ -1,0 +1,56 @@
+@page "/login"
+@attribute [AllowAnonymous]
+@inject ISecretStore SecretStore
+
+<div class="login-wrap">
+    <div class="card">
+        <h1>RenderServer Anmeldung</h1>
+        <p class="muted">Team-Zugang für das Blender-Render-Dashboard im LAN.</p>
+
+        @if (!SecretStore.HasDashboardPassword())
+        {
+            <div class="alert alert-warn">
+                <strong>Noch kein Passwort eingerichtet.</strong><br />
+                Bitte zuerst auf dem Server konfigurieren:<br />
+                <code class="mono">dotnet run --project src/RenderServer.Web -- --setup-password "&lt;Passwort&gt;"</code>
+            </div>
+        }
+
+        @if (Error == "invalid")
+        {
+            <div class="alert alert-error">Ungültiges Passwort.</div>
+        }
+        else if (Error == "locked")
+        {
+            <div class="alert alert-error">Zu viele Fehlversuche. Anmeldung vorübergehend gesperrt.</div>
+        }
+        else if (Error == "antiforgery")
+        {
+            <div class="alert alert-warn">Sitzung abgelaufen. Bitte erneut anmelden.</div>
+        }
+        else if (Error == "not_configured")
+        {
+            <div class="alert alert-warn">Anmeldung ist gesperrt, bis ein Passwort eingerichtet wurde.</div>
+        }
+
+        <form method="post" action="/dashboard/auth/login">
+            <AntiforgeryToken />
+            <div class="form-group">
+                <label for="password">Team-Passwort</label>
+                <input id="password" name="password" type="password" class="form-control" required autofocus />
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;" disabled="@(!SecretStore.HasDashboardPassword())">
+                Anmelden
+            </button>
+        </form>
+
+        <div style="margin-top:16px; text-align:center;">
+            <a href="/docs" target="_blank" class="muted">Frei zugängliche API-Dokumentation öffnen (/docs)</a>
+        </div>
+    </div>
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "error")]
+    public string? Error { get; set; }
+}

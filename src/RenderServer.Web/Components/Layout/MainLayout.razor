@@ -1,0 +1,27 @@
+@inherits LayoutComponentBase
+
+<div class="shell">
+    <aside class="sidebar">
+        <div class="brand">Blender RenderServer</div>
+        <NavLink class="nav-link" href="" Match="NavLinkMatch.All">Queue &amp; Aufträge</NavLink>
+        <NavLink class="nav-link" href="jobs/new">Neuer Auftrag</NavLink>
+        <NavLink class="nav-link" href="nodes">Render-Nodes</NavLink>
+        <NavLink class="nav-link" href="system">System &amp; API-Keys</NavLink>
+        <a class="nav-link" href="/docs" target="_blank">API-Dokumentation</a>
+
+        <AuthorizeView Policy="@AuthPolicies.DashboardOnly">
+            <Authorized>
+                <div class="sidebar-footer">
+                    <form method="post" action="/dashboard/auth/logout">
+                        <AntiforgeryToken />
+                        <button type="submit" class="btn btn-sm" style="width:100%; justify-content:center;">Abmelden</button>
+                    </form>
+                </div>
+            </Authorized>
+        </AuthorizeView>
+    </aside>
+
+    <main class="content">
+        @Body
+    </main>
+</div>
