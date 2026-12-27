@@ -280,38 +280,75 @@ def apply_render_settings(scene, config):
     }
 
 
-def register_preview_handler(preview_dir, max_dim=640):
+def register_preview_handler(preview_dir, output_prefix=None, output_format="PNG", max_dim=640):
     if not preview_dir:
         return
 
     os.makedirs(preview_dir, exist_ok=True)
+    expected_ext = ".exr" if (output_format or "").upper() == "OPEN_EXR" else ".png"
 
-    def on_render_post(scene, depsgraph=None):
+    def resolve_saved_frame_path(scene, frame):
         try:
-            frame = scene.frame_current
-            render_result = bpy.data.images.get("Render Result")
-            if render_result is None:
-                return
+            candidate = scene.render.frame_path(frame=frame)
+            if candidate and os.path.exists(candidate):
+                return candidate
+        except Exception:
+            pass
+        if output_prefix:
+            parent = os.path.dirname(os.path.abspath(output_prefix))
+            fallback = os.path.join(parent, f"frame_{frame:04d}{expected_ext}")
+            if os.path.exists(fallback):
+                return fallback
+        return None
 
-            tmp_full = os.path.join(preview_dir, f"_tmp_{frame:04d}.png")
-            final_preview = os.path.join(preview_dir, f"preview_{frame:04d}.png")
-
-            # Temporarily switch image_settings to 8-bit PNG so save_render applies view_settings (AgX/Filmic)
+    def on_render_write(scene, depsgraph=None):
+        """
+        Fires directly AFTER Blender has written the rendered frame file to disk.
+        Generates an 8-bit AgX/Filmic color-managed PNG preview and always prints a stdout marker
+        so RenderServer can immediately upload & persist the finished frame before the next frame starts.
+        """
+        frame = scene.frame_current
+        tmp_full = os.path.join(preview_dir, f"_tmp_{frame:04d}.png")
+        final_preview = os.path.join(preview_dir, f"preview_{frame:04d}.png")
+        try:
+            saved_ok = False
             img_settings = scene.render.image_settings
             old_fmt = img_settings.file_format
             old_depth = img_settings.color_depth
             old_color_mode = img_settings.color_mode
+
             try:
                 img_settings.file_format = "PNG"
                 img_settings.color_depth = "8"
                 img_settings.color_mode = "RGBA"
-                render_result.save_render(filepath=tmp_full, scene=scene)
+
+                render_result = bpy.data.images.get("Render Result")
+                if render_result is not None:
+                    try:
+                        render_result.save_render(filepath=tmp_full, scene=scene)
+                        saved_ok = os.path.exists(tmp_full) and os.path.getsize(tmp_full) > 0
+                    except Exception:
+                        saved_ok = False
+
+                if not saved_ok:
+                    saved_frame_path = resolve_saved_frame_path(scene, frame)
+                    if saved_frame_path:
+                        src_img = bpy.data.images.load(saved_frame_path, check_existing=False)
+                        try:
+                            src_img.save_render(filepath=tmp_full, scene=scene)
+                            saved_ok = os.path.exists(tmp_full) and os.path.getsize(tmp_full) > 0
+                        finally:
+                            bpy.data.images.remove(src_img)
             finally:
                 img_settings.file_format = old_fmt
                 img_settings.color_depth = old_depth
                 img_settings.color_mode = old_color_mode
 
-            # Load saved PNG, scale down if needed, and write final preview
+            if not saved_ok:
+                print(f"RenderServerPreviewError: frame={frame} error=no_preview_source", flush=True)
+                return
+
+            # Load saved 8-bit PNG, scale down if needed, and write final preview
             loaded = bpy.data.images.load(tmp_full, check_existing=False)
             try:
                 w, h = loaded.size[0], loaded.size[1]
@@ -330,9 +367,14 @@ def register_preview_handler(preview_dir, max_dim=640):
                         pass
             print(f"RenderServerPreview: frame={frame} path='{final_preview}'", flush=True)
         except Exception as exc:
-            print(f"RenderServerPreviewError: frame={scene.frame_current} error={exc}", file=sys.stderr, flush=True)
+            if os.path.exists(tmp_full):
+                try:
+                    os.remove(tmp_full)
+                except OSError:
+                    pass
+            print(f"RenderServerPreviewError: frame={frame} error={exc}", flush=True)
 
-    bpy.app.handlers.render_post.append(on_render_post)
+    bpy.app.handlers.render_write.append(on_render_write)
 
 
 def write_json(path, data):
@@ -399,7 +441,12 @@ def main():
     if mode == "render":
         preview_dir = config.get("previewDir")
         if preview_dir:
-            register_preview_handler(preview_dir, max_dim=int(config.get("previewMaxDimension", 640)))
+            register_preview_handler(
+                preview_dir,
+                output_prefix=config.get("outputPrefix"),
+                output_format=config.get("outputFormat", "PNG"),
+                max_dim=int(config.get("previewMaxDimension", 640)),
+            )
 
         write_json(
             result_path,

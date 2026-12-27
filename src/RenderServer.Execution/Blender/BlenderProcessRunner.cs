@@ -290,8 +290,77 @@ public sealed class BlenderProcessRunner : IRenderExecutor
                 stallWatchdogCts.Token)
             : Task.CompletedTask;
 
-        var logWriteLock = new SemaphoreSlim(1, 1);
+        using var logWriteLock = new SemaphoreSlim(1, 1);
+        using var publishLock = new SemaphoreSlim(1, 1);
+        var savedAwaitingPreview = new HashSet<int>();
         var publishedThisRun = 0;
+
+        async Task TryPublishFrameAsync(int frameNumber)
+        {
+            if (!pendingSet.Contains(frameNumber))
+            {
+                return;
+            }
+
+            await publishLock.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (publishedFrames.Contains(frameNumber))
+                {
+                    savedAwaitingPreview.Remove(frameNumber);
+                    return;
+                }
+
+                var expectedPath = Path.Combine(
+                    request.AttemptDirectory,
+                    FramePlanner.FormatFrameFileName(frameNumber, task.OutputFormat));
+
+                if (!File.Exists(expectedPath))
+                {
+                    return;
+                }
+
+                var expectedPreview = Path.Combine(previewDir, $"preview_{frameNumber:D4}.png");
+                var accepted = await onFrameRendered(
+                    frameNumber,
+                    expectedPath,
+                    File.Exists(expectedPreview) ? expectedPreview : null,
+                    CancellationToken.None);
+
+                if (accepted)
+                {
+                    publishedFrames.Add(frameNumber);
+                    savedAwaitingPreview.Remove(frameNumber);
+                    publishedThisRun++;
+                }
+            }
+            finally
+            {
+                publishLock.Release();
+            }
+        }
+
+        async Task FlushSavedFramesOtherThanAsync(int? currentActiveFrame)
+        {
+            List<int> toFlush;
+            await publishLock.WaitAsync(CancellationToken.None);
+            try
+            {
+                toFlush = savedAwaitingPreview
+                    .Where(f => (!currentActiveFrame.HasValue || f != currentActiveFrame.Value) && !publishedFrames.Contains(f))
+                    .OrderBy(f => f)
+                    .ToList();
+            }
+            finally
+            {
+                publishLock.Release();
+            }
+
+            foreach (var f in toFlush)
+            {
+                await TryPublishFrameAsync(f);
+            }
+        }
 
         async Task HandleLineAsync(string line, bool isError)
         {
@@ -338,6 +407,8 @@ public sealed class BlenderProcessRunner : IRenderExecutor
             var sample = BlenderOutputParser.TryParseSample(line);
             if (sample is not null && pendingSet.Contains(sample.Frame))
             {
+                await FlushSavedFramesOtherThanAsync(sample.Frame);
+
                 var now = DateTime.UtcNow;
                 if ((now - lastProgressEmitUtc).TotalMilliseconds >= 250 || sample.CurrentSample == sample.TotalSamples)
                 {
@@ -366,35 +437,50 @@ public sealed class BlenderProcessRunner : IRenderExecutor
                 }
             }
 
+            if (sample is null && TryParseFrameMarker(line, out var activeMarkerFrame))
+            {
+                await FlushSavedFramesOtherThanAsync(activeMarkerFrame);
+            }
+
             var timeParsed = BlenderOutputParser.TryParseTime(line);
             if (timeParsed is not null)
             {
                 _progressReporter.RecordFrameDuration(task.JobId, timeParsed.TotalSeconds);
             }
 
-            // Trigger frame publication specifically for the frame whose preview handler just completed,
-            // preventing fast subsequent frames from being picked up before their own preview is written.
-            if (TryParsePreviewFrame(line, out var readyFrame) &&
-                pendingSet.Contains(readyFrame) &&
-                !publishedFrames.Contains(readyFrame))
+            // Signal 1: Explicit preview handler completion (after render_write) -> publish immediately with preview!
+            if (TryParsePreviewFrame(line, out var readyFrame))
             {
-                var expectedPath = Path.Combine(
-                    request.AttemptDirectory,
-                    FramePlanner.FormatFrameFileName(readyFrame, task.OutputFormat));
+                await TryPublishFrameAsync(readyFrame);
+                return;
+            }
 
-                if (File.Exists(expectedPath))
+            // Signal 2: Blender's own "Saved: '...\frame_XXXX.exr'" line -> record frame as ready on disk.
+            // If render_write preview fires immediately afterward, Signal 1 publishes with preview;
+            // otherwise, flush any earlier saved frames immediately and also publish this frame if preview isn't emitted shortly.
+            var saved = BlenderOutputParser.TryParseSaved(line);
+            if (saved is not null && TryExtractFrameNumberFromPath(saved.Path, out var savedFrame) && pendingSet.Contains(savedFrame))
+            {
+                await FlushSavedFramesOtherThanAsync(savedFrame);
+
+                var expectedPreviewPath = Path.Combine(previewDir, $"preview_{savedFrame:D4}.png");
+                if (File.Exists(expectedPreviewPath))
                 {
-                    var expectedPreview = Path.Combine(previewDir, $"preview_{readyFrame:D4}.png");
-                    var accepted = await onFrameRendered(
-                        readyFrame,
-                        expectedPath,
-                        File.Exists(expectedPreview) ? expectedPreview : null,
-                        CancellationToken.None);
-
-                    if (accepted)
+                    await TryPublishFrameAsync(savedFrame);
+                }
+                else
+                {
+                    await publishLock.WaitAsync(CancellationToken.None);
+                    try
                     {
-                        publishedFrames.Add(readyFrame);
-                        publishedThisRun++;
+                        if (!publishedFrames.Contains(savedFrame))
+                        {
+                            savedAwaitingPreview.Add(savedFrame);
+                        }
+                    }
+                    finally
+                    {
+                        publishLock.Release();
                     }
                 }
             }
@@ -578,6 +664,49 @@ public sealed class BlenderProcessRunner : IRenderExecutor
                 return;
             }
         }
+    }
+
+    private static bool TryParseFrameMarker(string line, out int frameNumber)
+    {
+        frameNumber = 0;
+        var idx = line.IndexOf("Fra:", StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        var pos = idx + 4;
+        while (pos < line.Length && line[pos] == ' ')
+        {
+            pos++;
+        }
+
+        var start = pos;
+        while (pos < line.Length && char.IsDigit(line[pos]))
+        {
+            pos++;
+        }
+
+        return pos > start &&
+               int.TryParse(line.AsSpan(start, pos - start), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out frameNumber);
+    }
+
+    public static bool TryExtractFrameNumberFromPath(string path, out int frameNumber)
+    {
+        frameNumber = 0;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var fileName = Path.GetFileNameWithoutExtension(path.Trim());
+        if (string.IsNullOrEmpty(fileName) || !fileName.StartsWith("frame_", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var digits = fileName["frame_".Length..];
+        return digits.Length > 0 && int.TryParse(digits, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out frameNumber);
     }
 
     private static bool TryParsePreviewFrame(string line, out int frame)

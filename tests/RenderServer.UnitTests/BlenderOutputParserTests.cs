@@ -56,4 +56,17 @@ public sealed class BlenderOutputParserTests
         // Both 0 disables hard task timeout (relying solely on StallTimeoutMinutes)
         Assert.Null(BlenderProcessRunner.ComputeEffectiveTaskTimeoutMinutes(0, 0, 4));
     }
+
+    [Fact]
+    public void TryExtractFrameNumberFromPath_ExtractsExrAndPngFrameNumbers()
+    {
+        Assert.True(BlenderProcessRunner.TryExtractFrameNumberFromPath(@"C:\work\att_1\frame_0349.exr", out var f1));
+        Assert.Equal(349, f1);
+
+        Assert.True(BlenderProcessRunner.TryExtractFrameNumberFromPath("/tmp/att/frame_0001.png", out var f2));
+        Assert.Equal(1, f2);
+
+        Assert.False(BlenderProcessRunner.TryExtractFrameNumberFromPath(@"C:\work\att_1\preview_0001.png", out _));
+        Assert.False(BlenderProcessRunner.TryExtractFrameNumberFromPath("", out _));
+    }
 }

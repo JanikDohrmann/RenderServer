@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-27
+
+### Fixed
+
+- **Immediate Per-Frame Live Publishing & EXR Preview Generation in Blender 5.x:**
+  - Switched `render_override.py` from `bpy.app.handlers.render_post` (which fired *before* Blender wrote the frame to disk and silently aborted in headless Blender 5.3 when `Render Result` was unavailable) to `bpy.app.handlers.render_write` (which fires directly *after* the frame file is written) with direct fallback loading of the saved EXR/PNG file to generate AgX/Filmic color-managed 8-bit PNG previews and emit stdout readiness markers reliably.
+  - Updated `BlenderProcessRunner` to publish each completed frame immediately on both `RenderServerPreview`/`RenderServerPreviewError` and Blender's own `Saved:` / next-frame (`Fra:`) transitions so finished frames inside multi-frame chunks are uploaded and persisted right away instead of being held until process exit.
+
+### Changed
+
+- Increased default `MultiNode:LeaseDurationSeconds` from `60` to `120` seconds (with `SelfFenceSafetyMarginSeconds = 10` and `NodeOfflineThresholdSeconds = 60`) so active remote nodes survive routine controller updates and restarts cleanly without losing their lease.
+
 ## [1.2.3] - 2026-12-27
 
 ### Added
@@ -133,7 +145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.4...HEAD
+[1.2.4]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.0...v1.2.1

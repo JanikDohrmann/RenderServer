@@ -100,13 +100,13 @@ public sealed class MultiNodeOptions : IValidatableObject
     public int HeartbeatIntervalSeconds { get; set; } = 15;
 
     [Range(5, 3600)]
-    public int LeaseDurationSeconds { get; set; } = 60;
+    public int LeaseDurationSeconds { get; set; } = 120;
 
     [Range(1, 60)]
-    public int SelfFenceSafetyMarginSeconds { get; set; } = 5;
+    public int SelfFenceSafetyMarginSeconds { get; set; } = 10;
 
     [Range(5, 3600)]
-    public int NodeOfflineThresholdSeconds { get; set; } = 45;
+    public int NodeOfflineThresholdSeconds { get; set; } = 60;
 
     [Range(1, 300)]
     public int WatchdogIntervalSeconds { get; set; } = 15;
