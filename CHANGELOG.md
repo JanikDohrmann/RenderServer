@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Normalized path separators in `BlenderProcessRunner.TryExtractFrameNumberFromPath` so Windows-style frame paths parse reliably on Linux/Ubuntu runners.
+
 ## [1.2.5] - 2026-12-27
 
 ### Changed

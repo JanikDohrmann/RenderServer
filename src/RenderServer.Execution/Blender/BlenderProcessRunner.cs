@@ -699,7 +699,8 @@ public sealed class BlenderProcessRunner : IRenderExecutor
             return false;
         }
 
-        var fileName = Path.GetFileNameWithoutExtension(path.Trim());
+        var normalized = path.Trim().Replace('\\', '/');
+        var fileName = Path.GetFileNameWithoutExtension(normalized);
         if (string.IsNullOrEmpty(fileName) || !fileName.StartsWith("frame_", StringComparison.OrdinalIgnoreCase))
         {
             return false;
