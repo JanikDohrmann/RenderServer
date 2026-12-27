@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-12-27
+
+### Changed
+
+- Made the `JobDetail.razor` rendered frames gallery pagination dynamically fill **2 full rows** regardless of viewport width (`2 × computed CSS grid columns` via `ResizeObserver` in `upload.js`), preserving the first visible frame when resizing the browser window instead of fixing pagination to 10 frames.
+
 ## [1.2.4] - 2026-12-27
 
 ### Fixed
@@ -145,7 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added optional TLS certificate SHA-256 thumbprint pinning in `RenderServer.NodeAgent` and protected local token storage (DPAPI on Windows, `chmod 600` on Linux).
 - Upgraded NuGet packages to resolve known security advisories and enabled `NuGetAudit` (`moderate` and above) in CI.
 
-[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.4...HEAD
+[Unreleased]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.5...HEAD
+[1.2.5]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.4...v1.2.5
 [1.2.4]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/JanikDohrmann/RenderServer/compare/v1.2.1...v1.2.2

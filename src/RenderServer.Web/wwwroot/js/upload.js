@@ -71,3 +71,72 @@ window.renderServerUpload = {
         }
     }
 };
+
+window.renderServerGallery = {
+    _observers: {},
+    _nextId: 1,
+
+    observe: function (element, dotNetHelper) {
+        if (!element || !dotNetHelper) {
+            return 0;
+        }
+
+        const id = this._nextId++;
+        let lastCols = 0;
+        let debounceTimer = null;
+
+        const measure = () => {
+            if (!element.isConnected) {
+                return;
+            }
+
+            const style = window.getComputedStyle(element);
+            const tracks = style.gridTemplateColumns
+                ? style.gridTemplateColumns.trim().split(/\s+/).filter(Boolean)
+                : [];
+            let cols = tracks.length;
+            if (!cols || cols < 1) {
+                const gap = parseFloat(style.columnGap) || 14;
+                cols = Math.max(1, Math.floor((element.clientWidth + gap) / (200 + gap)));
+            }
+
+            if (cols !== lastCols) {
+                lastCols = cols;
+                dotNetHelper.invokeMethodAsync("OnGalleryColumnsChanged", cols).catch(() => {});
+            }
+        };
+
+        const scheduleMeasure = () => {
+            if (debounceTimer) {
+                clearTimeout(debounceTimer);
+            }
+            debounceTimer = setTimeout(measure, 80);
+        };
+
+        const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleMeasure) : null;
+        if (ro) {
+            ro.observe(element);
+        }
+        window.addEventListener("resize", scheduleMeasure);
+        measure();
+
+        this._observers[id] = { ro, scheduleMeasure, getTimer: () => debounceTimer };
+        return id;
+    },
+
+    unobserve: function (id) {
+        const entry = this._observers[id];
+        if (!entry) {
+            return;
+        }
+        if (entry.ro) {
+            entry.ro.disconnect();
+        }
+        window.removeEventListener("resize", entry.scheduleMeasure);
+        const timer = entry.getTimer();
+        if (timer) {
+            clearTimeout(timer);
+        }
+        delete this._observers[id];
+    }
+};
