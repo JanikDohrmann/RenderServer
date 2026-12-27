@@ -205,10 +205,30 @@ else
 
     @if (_job.Artifacts.Count > 0)
     {
+        var totalFramePages = Math.Max(1, (_job.Artifacts.Count + FramesPageSize - 1) / FramesPageSize);
+        var currentFramePage = Math.Clamp(_framesPage, 1, totalFramePages);
+        var frameSkip = (currentFramePage - 1) * FramesPageSize;
+        var pagedArtifacts = _job.Artifacts.Skip(frameSkip).Take(FramesPageSize).ToList();
+        var frameFrom = frameSkip + 1;
+        var frameTo = frameSkip + pagedArtifacts.Count;
+
         <div class="card">
-            <h2>Gerenderte Frames (@_job.Artifacts.Count)</h2>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+                <h2 style="margin:0;">Gerenderte Frames (@_job.Artifacts.Count)</h2>
+                @if (totalFramePages > 1)
+                {
+                    <div class="pagination-controls">
+                        <span class="muted mono" style="font-size:0.85rem;">@frameFrom–@frameTo von @_job.Artifacts.Count</span>
+                        <button class="btn btn-sm" disabled="@(currentFramePage <= 1)" @onclick="() => _framesPage = 1">«</button>
+                        <button class="btn btn-sm" disabled="@(currentFramePage <= 1)" @onclick="() => _framesPage = Math.Max(1, currentFramePage - 1)">‹ Zurück</button>
+                        <span class="mono" style="font-size:0.85rem; padding:0 4px;">Seite @currentFramePage / @totalFramePages</span>
+                        <button class="btn btn-sm" disabled="@(currentFramePage >= totalFramePages)" @onclick="() => _framesPage = Math.Min(totalFramePages, currentFramePage + 1)">Weiter ›</button>
+                        <button class="btn btn-sm" disabled="@(currentFramePage >= totalFramePages)" @onclick="() => _framesPage = totalFramePages">»</button>
+                    </div>
+                }
+            </div>
             <div class="gallery">
-                @foreach (var art in _job.Artifacts)
+                @foreach (var art in pagedArtifacts)
                 {
                     <div class="frame-card">
                         @if (art.IntegrityStatus != "Valid")
@@ -244,11 +264,44 @@ else
                     </div>
                 }
             </div>
+            @if (totalFramePages > 1)
+            {
+                <div class="pagination-bar">
+                    <span class="muted mono" style="font-size:0.85rem;">Zeige Frames @frameFrom–@frameTo von @_job.Artifacts.Count (10 pro Seite · 2 Reihen)</span>
+                    <div class="pagination-controls">
+                        <button class="btn btn-sm" disabled="@(currentFramePage <= 1)" @onclick="() => _framesPage = 1">« Erste</button>
+                        <button class="btn btn-sm" disabled="@(currentFramePage <= 1)" @onclick="() => _framesPage = Math.Max(1, currentFramePage - 1)">‹ Zurück</button>
+                        <span class="mono" style="font-size:0.85rem; padding:0 6px;">Seite @currentFramePage / @totalFramePages</span>
+                        <button class="btn btn-sm" disabled="@(currentFramePage >= totalFramePages)" @onclick="() => _framesPage = Math.Min(totalFramePages, currentFramePage + 1)">Weiter ›</button>
+                        <button class="btn btn-sm" disabled="@(currentFramePage >= totalFramePages)" @onclick="() => _framesPage = totalFramePages">Letzte »</button>
+                    </div>
+                </div>
+            }
         </div>
     }
 
+    var totalTaskPages = Math.Max(1, (_job.Tasks.Count + TasksPageSize - 1) / TasksPageSize);
+    var currentTaskPage = Math.Clamp(_tasksPage, 1, totalTaskPages);
+    var taskSkip = (currentTaskPage - 1) * TasksPageSize;
+    var pagedTasks = _job.Tasks.Skip(taskSkip).Take(TasksPageSize).ToList();
+    var taskFrom = _job.Tasks.Count == 0 ? 0 : taskSkip + 1;
+    var taskTo = taskSkip + pagedTasks.Count;
+
     <div class="card">
-        <h2>Tasks &amp; Versuche (@_job.Tasks.Count)</h2>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+            <h2 style="margin:0;">Tasks &amp; Versuche (@_job.Tasks.Count)</h2>
+            @if (totalTaskPages > 1)
+            {
+                <div class="pagination-controls">
+                    <span class="muted mono" style="font-size:0.85rem;">@taskFrom–@taskTo von @_job.Tasks.Count</span>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage <= 1)" @onclick="() => _tasksPage = 1">«</button>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage <= 1)" @onclick="() => _tasksPage = Math.Max(1, currentTaskPage - 1)">‹ Zurück</button>
+                    <span class="mono" style="font-size:0.85rem; padding:0 4px;">Seite @currentTaskPage / @totalTaskPages</span>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage >= totalTaskPages)" @onclick="() => _tasksPage = Math.Min(totalTaskPages, currentTaskPage + 1)">Weiter ›</button>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage >= totalTaskPages)" @onclick="() => _tasksPage = totalTaskPages">»</button>
+                </div>
+            }
+        </div>
         <table class="table">
             <thead>
                 <tr>
@@ -263,7 +316,7 @@ else
                 </tr>
             </thead>
             <tbody>
-                @foreach (var task in _job.Tasks)
+                @foreach (var task in pagedTasks)
                 {
                     <tr>
                         <td>@task.SequenceNumber</td>
@@ -322,6 +375,19 @@ else
                 }
             </tbody>
         </table>
+        @if (totalTaskPages > 1)
+        {
+            <div class="pagination-bar">
+                <span class="muted mono" style="font-size:0.85rem;">Zeige Tasks @taskFrom–@taskTo von @_job.Tasks.Count (50 pro Seite)</span>
+                <div class="pagination-controls">
+                    <button class="btn btn-sm" disabled="@(currentTaskPage <= 1)" @onclick="() => _tasksPage = 1">« Erste</button>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage <= 1)" @onclick="() => _tasksPage = Math.Max(1, currentTaskPage - 1)">‹ Zurück</button>
+                    <span class="mono" style="font-size:0.85rem; padding:0 6px;">Seite @currentTaskPage / @totalTaskPages</span>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage >= totalTaskPages)" @onclick="() => _tasksPage = Math.Min(totalTaskPages, currentTaskPage + 1)">Weiter ›</button>
+                    <button class="btn btn-sm" disabled="@(currentTaskPage >= totalTaskPages)" @onclick="() => _tasksPage = totalTaskPages">Letzte »</button>
+                </div>
+            </div>
+        }
     </div>
 
     <div class="card">
@@ -374,9 +440,15 @@ else
 
     [Parameter] public Guid Id { get; set; }
 
+    private const int FramesPageSize = 10; // 2 rows x 5 frames
+    private const int TasksPageSize = 50;
+
     private JobDetailDto? _job;
     private string? _error;
     private int _editPriority;
+    private int _framesPage = 1;
+    private int _tasksPage = 1;
+    private Guid _loadedJobId;
     private readonly Dictionary<Guid, LiveAttemptState> _liveAttempts = new();
     private readonly List<string> _logLines = [];
     private string _logFilter = "all";
@@ -396,10 +468,20 @@ else
         try
         {
             _error = null;
+            if (_loadedJobId != Id)
+            {
+                _loadedJobId = Id;
+                _framesPage = 1;
+                _tasksPage = 1;
+            }
             _job = await JobService.GetJobDetailAsync(Id);
             if (_job is not null)
             {
                 _editPriority = _job.Summary.Priority;
+                var maxFramePages = Math.Max(1, (_job.Artifacts.Count + FramesPageSize - 1) / FramesPageSize);
+                _framesPage = Math.Clamp(_framesPage, 1, maxFramePages);
+                var maxTaskPages = Math.Max(1, (_job.Tasks.Count + TasksPageSize - 1) / TasksPageSize);
+                _tasksPage = Math.Clamp(_tasksPage, 1, maxTaskPages);
             }
             if (_job?.Summary.ActiveAttempts is { } attempts)
             {
